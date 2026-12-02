@@ -539,6 +539,11 @@ class FixConflicts(unittest.TestCase):
         self.assertEqual(self.b.msg, "✗ could not start fixing #7: not trusted")
 
 
+def pick(b, name):
+    """Moves the ctrl+s cursor onto a setting by its field name, whatever the order."""
+    b.settingsui["idx"] = [n for n, _ in b.settings_fields()].index(name)
+
+
 class Settings(unittest.TestCase):
     def setUp(self):
         self.b = board("review", review=[review(5)])
@@ -546,6 +551,7 @@ class Settings(unittest.TestCase):
 
     def test_refresh_interval_cycles_with_arrows_and_zero_means_manual(self):
         self.assertEqual(self.b.pr_interval(), 15 * 60)
+        pick(self.b, "refresh")
         self.b.handle("right")
         self.assertEqual(self.b.pr_interval(), 30 * 60)
         for _ in range(2):  # 30 -> 60 -> 0
@@ -559,8 +565,7 @@ class Settings(unittest.TestCase):
         self.assertGreater(self.b.pr_interval(), 5 * 60)
 
     def test_draft_toggle_persists_and_requests_a_refresh(self):
-        for _ in range(2):  # past PR projects to drafts
-            self.b.handle("down")
+        pick(self.b, "drafts")
         self.b.refresh_requested.clear()
         self.b.handle("space")
         self.assertTrue(self.b.meta.settings["include_drafts"])
@@ -570,8 +575,7 @@ class Settings(unittest.TestCase):
 
     def test_auto_re_review_is_on_until_turned_off_and_that_survives_a_restart(self):
         self.assertTrue(self.b.auto_rereview())
-        for _ in range(4):
-            self.b.handle("down")
+        pick(self.b, "rereview")
         self.assertIn("[x] on", "\n".join(ab.plain(l) for l in ab.compose(self.b, 110, 30)[0]))
         self.b.handle("space")
         self.assertFalse(ab.Meta(self.b.meta.path).settings["auto_rereview"])
@@ -591,8 +595,7 @@ class Settings(unittest.TestCase):
         self.assertNotIn("keep_team_reviews", self.b.meta.settings)
 
     def test_review_command_can_be_edited_and_reset(self):
-        for _ in range(5):
-            self.b.handle("down")
+        pick(self.b, "review_cmd")
         self.b.handle("enter")
         self.b.handle("ctrl+u")
         for c in "/my-review {urls}":
@@ -605,22 +608,35 @@ class Settings(unittest.TestCase):
         self.assertNotIn("review_command", self.b.meta.settings)
 
     def test_there_are_no_review_team_fields(self):
-        self.assertEqual([n for n, _ in self.b.settings_fields()], ["refresh", "pr_projects", "drafts", "age", "rereview", "review_cmd", "review_cmd_gl", "team_reviews", "autofix",
+        self.assertEqual([n for n, _ in self.b.settings_fields()], ["pr_projects", "refresh", "drafts", "autofix", "age", "team_reviews", "rereview", "review_cmd", "review_cmd_gl",
                                                                        "atl_site", "atl_email", "atl_token", "mention_refresh", "first_load", "reply_folders", "reply_cmd",
                                                                        "dictate_record", "dictate_cmd", "update_on_start"])
 
 
     def test_settings_persist_across_restarts_and_do_not_disturb_old_files(self):
+        pick(self.b, "refresh")
         self.b.handle("right")
         again = ab.Meta(self.b.meta.path)
         self.assertEqual(again.settings["pr_refresh_minutes"], 30)
+
+    def test_settings_sit_under_a_heading_per_group(self):
+        text = "\n".join(ab.plain(l) for l in ab.compose(self.b, 130, 50)[0])
+        heads = ["Pull requests", "Review queue", "Mentions", "Replies", "Dictation", "Startup"]
+        self.assertEqual([h for h in heads if f"│ {h} " in text], heads)
+        self.assertLess(text.index("│ Mentions "), text.index("Atlassian site"))
+
+    def test_a_short_screen_scrolls_to_keep_the_chosen_setting_in_sight(self):
+        pick(self.b, "update_on_start")
+        text = "\n".join(ab.plain(l) for l in ab.compose(self.b, 110, 24)[0])
+        self.assertIn("▸ Update on start", text)
+        self.assertIn(f"settings · {len(self.b.settings_fields())} of {len(self.b.settings_fields())}", text)
 
     def test_popup_fits_every_width_and_esc_closes_it(self):
         for width in (60, 90, 130):
             for line in ab.compose(self.b, width, 24)[0]:
                 self.assertLessEqual(ab.seg_width(line.segs), width, ab.plain(line))
         text = "\n".join(ab.plain(l) for l in ab.compose(self.b, 110, 24)[0])
-        self.assertIn("PR refresh", text)
+        self.assertIn("Pull requests", text)
         self.assertIn("every 15 min", text)
         self.b.handle("esc")
         self.assertIsNone(self.b.settingsui)
@@ -646,8 +662,7 @@ class ReviewQueueAge(unittest.TestCase):
 
     def test_the_setting_cycles_and_zero_shows_every_pr(self):
         self.b.handle("ctrl+s")
-        for _ in range(3):
-            self.b.handle("down")
+        pick(self.b, "age")
         self.b.handle("right")
         self.assertEqual((self.b.meta.settings["review_max_age_days"], self.shown()), (60, [45, 2]))
         for _ in range(4):  # 60 -> 90 -> 180 -> 365 -> 0
@@ -660,8 +675,7 @@ class ReviewQueueAge(unittest.TestCase):
     def test_the_default_is_not_written_to_the_settings_file(self):
         self.b.meta.settings["review_max_age_days"] = 14
         self.b.handle("ctrl+s")
-        for _ in range(3):
-            self.b.handle("down")
+        pick(self.b, "age")
         self.b.handle("right")
         self.assertNotIn("review_max_age_days", self.b.meta.settings)
         self.assertEqual(self.b.review_age_days(), 30)
@@ -1115,7 +1129,7 @@ class ChoosePrProjects(unittest.TestCase):
         self.b.set_sessions([session(1), session(2, "scum-map")])
         self.b.known = [("web-app", self.extra)]
         self.b.handle("ctrl+s")
-        self.b.handle("down")  # PR projects
+        pick(self.b, "pr_projects")
         self.b.handle("enter")
 
     def screen(self):

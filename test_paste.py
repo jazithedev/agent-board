@@ -166,8 +166,7 @@ class PasteRouting(unittest.TestCase):
         self.assertEqual(b.tagpicker["text"], "Customer Facing")
         b.handle("esc")
         b.handle("ctrl+s")
-        for _ in range(5):  # PR refresh, PR projects, drafts, review queue age, auto re-review, then the review command
-            b.handle("down")
+        b.settingsui["idx"] = [n for n, _ in b.settings_fields()].index("review_cmd")
         b.handle("enter")
         b.handle("ctrl+u")
         b.handle("paste", "/my-review {urls}")

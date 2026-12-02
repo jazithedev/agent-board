@@ -41,7 +41,7 @@ That's the whole thing. Handy variations:
 | `agent-board --update` | update to the latest version |
 | `agent-board --help` | all options |
 
-To update both before every start, turn on *Update on start* in settings (`ctrl+s`): the board runs `claude update`, then `agent-board --update`, and restarts itself when it got a new version. Each step gives up after 2 minutes; a failed update is printed and the board opens anyway.
+To update both before every start, turn on *Startup › Update on start* in settings (`ctrl+s`): the board runs `claude update`, then `agent-board --update`, and restarts itself when it got a new version. Each step gives up after 2 minutes; a failed update is printed and the board opens anyway.
 
 Press **`?`** inside the board: it lists exactly the shortcuts that work in the view you are looking at.
 
@@ -90,7 +90,7 @@ its turn is shown as **Idle**, even when Claude Code's own state still says "wor
 - **Prompt like Claude Code**: long pastes collapse into `[Pasted text #1 +97 lines]` chips (the full text is what gets sent), `ctrl+j` adds a new line, a long prompt grows upward into as many rows as it needs (up to half the screen, then it scrolls with the caret), and a half-written prompt survives while you open other sessions. The caret moves with `←` `→`, a click, `ctrl+←` / `ctrl+→` (by word) and `home` / `end` (start / end of the caret row; again for the next / previous row), `↑` / `↓` between its rows; `delete`, `ctrl+w` and `alt+backspace` edit around it.
 - **Mouse**: a click selects a session, a double-click opens it; dragging highlights text live and copies it.
 
-**Pull requests** (optional). Two more tabs in the title row, **Review queue** and **My PRs**, for the projects that have sessions on the board, or the projects you tick under *PR projects* in settings (`ctrl+s`): any folder you have used Claude Code in, with or without sessions. `alt+←` / `alt+→` move between tabs, and a click on a tab opens it. Numbers in brackets follow each tab name, with no words, in a fixed order: **Sessions** (awaiting input · working · idle · completed), **Review queue** (to review), **My PRs** (conflicts and failing CI added together · changes requested and unresolved threads added together · ready to merge) and **Mentions** (waiting on you). Red is broken (a conflict, failing CI), yellow waits on you, green is good (ready to merge, completed), orange is working and gray is idle. A number of zero is not shown, so go by the colour (and the order) to tell which is which; the brackets are left out when nothing is left or nothing is loaded yet. `?` lists the order too. The line under the tabs says when the PRs were loaded:
+**Pull requests** (optional). Two more tabs in the title row, **Review queue** and **My PRs**, for the projects that have sessions on the board, or the projects you tick under *Pull requests › Projects* in settings (`ctrl+s`): any folder you have used Claude Code in, with or without sessions. `alt+←` / `alt+→` move between tabs, and a click on a tab opens it. Numbers in brackets follow each tab name, with no words, in a fixed order: **Sessions** (awaiting input · working · idle · completed), **Review queue** (to review), **My PRs** (conflicts and failing CI added together · changes requested and unresolved threads added together · ready to merge) and **Mentions** (waiting on you). Red is broken (a conflict, failing CI), yellow waits on you, green is good (ready to merge, completed), orange is working and gray is idle. A number of zero is not shown, so go by the colour (and the order) to tell which is which; the brackets are left out when nothing is left or nothing is loaded yet. `?` lists the order too. The line under the tabs says when the PRs were loaded:
 
 ```
  🦎 Jazi's Agent Board    Sessions (1·3·4)  Review queue (3)  My PRs (2·1·1)  Mentions (4)
@@ -150,9 +150,9 @@ its turn is shown as **Idle**, even when Claude Code's own state still says "wor
 ```
 
 - `enter` shows the last comments under the row, `o` opens the thread in the browser.
-- `r` starts a background session (`Reply: WEB-5149`) that reads the thread and whatever it points to and **drafts** your reply; it never posts anything. It starts in the folder you set for the Jira project under *Reply folders* in settings (`BI=/srv/www/tools, FP=/srv/www/web`), else in your home folder. The prompt is a setting too. A ⟳ marks the thread while a session is on it, and `→` opens that session.
+- `r` starts a background session (`Reply: WEB-5149`) that reads the thread and whatever it points to and **drafts** your reply; it never posts anything. It starts in the folder you set for the Jira project under *Replies › Folders* in settings (`BI=/srv/www/tools, FP=/srv/www/web`), else in your home folder. The prompt is a setting too. A ⟳ marks the thread while a session is on it, and `→` opens that session.
 - Your reply on Jira or Confluence moves the thread to *Answered by you*, where it stays 3 days. `d` marks a thread done (you answered on Slack or in person) and `z` snoozes it for a day; both last until someone asks you there again. The marks are kept in `meta.json`.
-- The first load looks back 7 days (*Mentions first load* in settings: 7, 14, 30 or 60). After that, each load asks only for what changed since the previous one, so a board that was closed for a week catches up on the whole week. Loads run every 15 minutes (*Mentions refresh*) and on `ctrl+l` in the tab.
+- The first load looks back 7 days (*Mentions › First load* in settings: 7, 14, 30 or 60). After that, each load asks only for what changed since the previous one, so a board that was closed for a week catches up on the whole week. Loads run every 15 minutes (*Mentions › Refresh*) and on `ctrl+l` in the tab.
 
 **Usage, limits and disk** (optional). The bottom of the screen can show your recent usage (turns, tokens, models, projects, from your local transcripts), your **5-hour and weekly rate limits** (account-wide) with a countdown to each reset, and a **Disk** row: how full the disk is, how much is free, and how much Claude Code's own data and your sessions' git worktrees take. The bar turns yellow below 15% free and red below 5%. If your projects live on another disk, each disk gets its own row.
 
@@ -166,7 +166,7 @@ its turn is shown as **Idle**, even when Claude Code's own state still says "wor
 ## Mentions: setup
 
 1. Create an API token at <https://id.atlassian.com/manage-profile/security/api-tokens>.
-2. In the board, `ctrl+s`: set *Atlassian site* (`acme`, `acme.atlassian.net` or any link to it), *Atlassian e-mail* and *Atlassian API token*. The token is never drawn on screen.
+2. In the board, `ctrl+s`: under *Mentions*, set *Atlassian site* (`acme`, `acme.atlassian.net` or any link to it), *E-mail* and *API token*. The token is never drawn on screen.
 3. They are saved to `~/.config/agent-board/atlassian.json`, readable only by you, not to `meta.json`.
 
 Each load is a few read-only REST calls with that token: one Jira search (`comment ~ "<your account id>" OR description ~ …`), then the comments of each issue it finds; four Confluence searches (comments that mention you, your own comments, new comments on pages you commented on, pages that mention you), then the comments of each page they touch. What was loaded is kept in `~/.cache/agent-board/mentions.json`; deleting it only makes the next load a first load again.
@@ -221,8 +221,8 @@ sudo apt install wl-clipboard   # Wayland
 
 `ctrl+n` records from your microphone, and a second `ctrl+n` stops and turns the speech into text at the caret. Read it, edit it, press `enter`. (`ctrl+v` stays paste.) While it records, the footer draws a live level meter (`● recording ▁▂▅▇▅▃▁`) read from the recording itself, so a flat line tells you the wrong or a muted microphone is in use. It needs a recorder that writes 16 kHz, 16-bit WAV, as the default does. It works on the Sessions tab and nothing is sent anywhere by the board itself: two commands do the work, and both are settings (`ctrl+s`), so you can swap either:
 
-- **Dictation recorder**: writes a WAV file. Default: `arecord -q -f S16_LE -r 16000 -c 1 {audio}` (`sudo apt install alsa-utils`).
-- **Dictation command**: reads that file and prints the text on stdout. Default: the bundled `dictate.py`, which runs [faster-whisper](https://github.com/SYSTRAN/faster-whisper) locally (`pip install faster-whisper`; the first run downloads the model). Choose the model and language with `AGENT_BOARD_WHISPER_MODEL` (`tiny`, `base` by default, `small`, …) and `AGENT_BOARD_WHISPER_LANGUAGE` (for example `pl`; empty detects it).
+- **Dictation › Recorder**: writes a WAV file. Default: `arecord -q -f S16_LE -r 16000 -c 1 {audio}` (`sudo apt install alsa-utils`).
+- **Dictation › Command**: reads that file and prints the text on stdout. Default: the bundled `dictate.py`, which runs [faster-whisper](https://github.com/SYSTRAN/faster-whisper) locally (`pip install faster-whisper`; the first run downloads the model). Choose the model and language with `AGENT_BOARD_WHISPER_MODEL` (`tiny`, `base` by default, `small`, …) and `AGENT_BOARD_WHISPER_LANGUAGE` (for example `pl`; empty detects it).
 
 `{audio}` stands for the recording's path; a command without it gets the path as its last argument. Any speech-to-text client fits, for example `whisper-cli -m ~/models/ggml-base.en.bin -nt -f {audio}` for whisper.cpp. The recording lives in a temporary folder and is deleted when the text is ready.
 

@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.41.1"
+__version__ = "0.41.2"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -429,6 +429,19 @@ PR_VIEWS = ("review", "mine")
 TAB_VIEWS = (*PR_VIEWS, "mentions")  # every tab but Sessions: none of them has the prompt
 VIEW_LABEL = {"status": "by status", "project": "by project", "review": "review queue", "mine": "my pull requests", "mentions": "mentions"}
 TABS = (("sessions", "Sessions"), ("review", "Review queue"), ("mine", "My PRs"), ("mentions", "Mentions"))  # the title row's tabs; Sessions is grouped by status or project
+SETTINGS_GROUPS = [  # ctrl+s, grouped by what they act on: (heading, [(field, label under the heading, full name)])
+    ("Pull requests", [("pr_projects", "Projects", "PR projects"), ("refresh", "Refresh", "PR refresh"), ("drafts", "Include drafts", "Include drafts"),
+                       ("autofix", "Auto fix conflicts", "Auto fix conflicts")]),
+    ("Review queue", [("age", "Age limit", "Review queue age"), ("team_reviews", "Team reviews", "Team reviews"), ("rereview", "Auto re-review", "Auto re-review"),
+                      ("review_cmd", "Review command", "Review command"), ("review_cmd_gl", "GitLab prompt", "GitLab review prompt")]),
+    ("Mentions", [("atl_site", "Atlassian site", "Atlassian site"), ("atl_email", "E-mail", "Atlassian e-mail"), ("atl_token", "API token", "Atlassian API token"),
+                  ("mention_refresh", "Refresh", "Mentions refresh"), ("first_load", "First load", "Mentions first load")]),
+    ("Replies", [("reply_folders", "Folders", "Reply folders"), ("reply_cmd", "Prompt", "Reply prompt")]),
+    ("Dictation", [("dictate_record", "Recorder", "Dictation recorder"), ("dictate_cmd", "Command", "Dictation command")]),
+    ("Startup", [("update_on_start", "Update on start", "Update on start")]),
+]
+SETTINGS_LABEL_WIDTH = 20
+SETTINGS_VALUE_WIDTH = 32  # choices and toggles pad to this, so their notes line up in one column
 GROUPINGS = ("status", "project")
 REVIEW_GROUPINGS = ("project", "ticket")  # ticket: the key before the colon in the PR title
 NO_TICKET = "No ticket"
@@ -2347,10 +2360,8 @@ class Board:
         self.scroll = 0
 
     def settings_fields(self) -> list[tuple[str, str]]:
-        return [("refresh", "PR refresh"), ("pr_projects", "PR projects"), ("drafts", "Include drafts"), ("age", "Review queue age"), ("rereview", "Auto re-review"), ("review_cmd", "Review command"), ("review_cmd_gl", "GitLab review prompt"), ("team_reviews", "Team reviews"), ("autofix", "Auto fix conflicts"),
-                ("atl_site", "Atlassian site"), ("atl_email", "Atlassian e-mail"), ("atl_token", "Atlassian API token"), ("mention_refresh", "Mentions refresh"),
-                ("first_load", "Mentions first load"), ("reply_folders", "Reply folders"), ("reply_cmd", "Reply prompt"),
-                ("dictate_record", "Dictation recorder"), ("dictate_cmd", "Dictation command"), ("update_on_start", "Update on start")]
+        """Every setting in the order shown, with the full name messages use ("change Dictation recorder in ctrl+s")."""
+        return [(name, full) for _, fields in SETTINGS_GROUPS for name, _, full in fields]
 
     def setting_text(self, name: str) -> str:
         s = self.meta.settings
@@ -3347,60 +3358,87 @@ def _overlay_slash(lines: list[Line], width: int, matches: list, chosen: int) ->
     lines[len(lines) - count :] = shown
 
 
+def _setting_value(board: Board, name: str, width: int) -> tuple[list[Seg], str]:
+    """One setting's value as drawn, and the faint note that explains it ("" for none)."""
+    ui, s = board.settingsui, board.meta.settings
+    editing = bool(ui["edit"]) and ui["edit"]["field"] == name
+
+    def choice(text: str) -> list[Seg]:
+        return [("◂ ", "faint"), (text, "bold"), (" ▸", "faint")]
+
+    def toggle(on: bool, yes: str = "on", no: str = "off") -> list[Seg]:
+        return [(f"[x] {yes}" if on else f"[ ] {no}", "done" if on else "faint")]
+
+    if name == "refresh":
+        minutes = s.get("pr_refresh_minutes", DEFAULT_PR_REFRESH)
+        return choice("only when I press ctrl+l" if minutes == 0 else f"every {minutes} min"), ""
+    if name == "pr_projects":
+        chosen = board.chosen_pr_projects()
+        return [("every project with sessions" if chosen is None else f"{len(chosen)} chosen", "bold")], "enter to choose"
+    if name == "drafts":
+        return toggle(bool(s.get("include_drafts")), "yes", "no"), "draft PRs in the review queue"
+    if name == "autofix":
+        return toggle(board.auto_fix_conflicts()), "a session resolves conflicts in your PRs"
+    if name == "age":
+        days = board.review_age_days()
+        return choice(f"hide PRs older than {days} days" if days else "show every PR"), ""
+    if name == "team_reviews":
+        return toggle(s.get("keep_team_reviews") is not False, "kept", "dropped"), "a PR asked of your team, once a teammate reviewed it"
+    if name == "rereview":
+        return toggle(board.auto_rereview()), "a session re-reviews PRs you approved that changed"
+    if name == "mention_refresh":
+        minutes = board.mention_interval() // 60
+        return choice("only when I press ctrl+l" if minutes == 0 else f"every {minutes} min"), "loads only what changed since the last load"
+    if name == "first_load":
+        return choice(f"look back {board.first_load_days()} days"), "only for the very first load"
+    if name == "update_on_start":
+        return toggle(bool(s.get("update_on_start"))), "update Claude Code and the board before it opens"
+    if editing:
+        return [(secret_text(name, ui["edit"]["text"]), "bold"), ("▏", "accent")], ""
+    if name == "atl_token":
+        token = board.atl.token
+        return [(f"set (…{token[-4:]})" if token else "not set (enter to add; create one at id.atlassian.com)", "dim" if token else "faint")], ""
+    text = board.setting_text(name)
+    if name == "reply_folders" and not text:
+        return [(fit("not set (enter to add: BI=/srv/www/tools, FP=… a Jira project key and its folder)", max(10, width - 32)), "faint")], ""
+    return [(fit(text, max(10, width - 32)) if text else "not set (enter to add)", "dim" if text else "faint")], ""
+
+
 def _overlay_settings(board: Board, lines: list[Line], width: int) -> None:
+    """ctrl+s: the settings under a heading per group, the choices' notes in one column; scrolls when the screen is short."""
     ui = board.settingsui
-    fields = board.settings_fields()
-    ui["idx"] = min(ui["idx"], len(fields) - 1)
-    s = board.meta.settings
-    rows: list[list[Seg]] = []
-    for i, (name, label) in enumerate(fields):
-        on = i == ui["idx"]
-        arrow = (" ▸ " if on else "   ", "accent")
-        if name == "refresh":
-            minutes = s.get("pr_refresh_minutes", DEFAULT_PR_REFRESH)
-            value = "only when I press ctrl+l" if minutes == 0 else f"every {minutes} min"
-            shown: list[Seg] = [("◂ ", "faint"), (value, "bold"), (" ▸", "faint")]
-        elif name == "drafts":
-            shown = [("[x] yes" if s.get("include_drafts") else "[ ] no", "done" if s.get("include_drafts") else "faint")]
-        elif name == "pr_projects":
-            chosen = board.chosen_pr_projects()
-            value = "every project with sessions" if chosen is None else f"{len(chosen)} chosen"
-            shown = [(value, "bold"), ("  enter to choose", "faint")]
-        elif name == "team_reviews":
-            keep = s.get("keep_team_reviews") is not False
-            shown = [("[x] kept" if keep else "[ ] dropped", "done" if keep else "faint"), ("  a PR asked of your team, once a teammate reviewed it", "faint")]
-        elif name == "rereview":
-            on_ = board.auto_rereview()
-            shown = [("[x] on" if on_ else "[ ] off", "done" if on_ else "faint"), ("  a session re-reviews PRs you approved that changed", "faint")]
-        elif name == "autofix":
-            on_ = board.auto_fix_conflicts()
-            shown = [("[x] on" if on_ else "[ ] off", "done" if on_ else "faint"), ("  a session resolves conflicts in your PRs", "faint")]
-        elif name == "update_on_start":
-            on_ = bool(s.get("update_on_start"))
-            shown = [("[x] on" if on_ else "[ ] off", "done" if on_ else "faint"), ("  update Claude Code and the board before it opens", "faint")]
-        elif name == "age":
-            days = board.review_age_days()
-            shown = [("◂ ", "faint"), (f"hide PRs older than {days} days" if days else "show every PR", "bold"), (" ▸", "faint")]
-        elif name == "mention_refresh":
-            minutes = board.mention_interval() // 60
-            shown = [("◂ ", "faint"), ("only when I press ctrl+l" if minutes == 0 else f"every {minutes} min", "bold"), (" ▸", "faint"), ("  loads only what changed since the last load", "faint")]
-        elif name == "first_load":
-            shown = [("◂ ", "faint"), (f"look back {board.first_load_days()} days", "bold"), (" ▸", "faint"), ("  only for the very first load", "faint")]
-        elif name == "atl_token" and not (ui["edit"] and ui["edit"]["field"] == name):
-            token = board.atl.token
-            shown = [(f"set (…{token[-4:]})" if token else "not set (enter to add; create one at id.atlassian.com)", "dim" if token else "faint")]
-        elif name == "reply_folders" and not (ui["edit"] and ui["edit"]["field"] == name) and not board.setting_text(name):
-            shown = [(fit("not set (enter to add: BI=/srv/www/tools, FP=… a Jira project key and its folder)", max(10, width - 32)), "faint")]
-        else:
-            text = board.setting_text(name)
-            if ui["edit"] and ui["edit"]["field"] == name:
-                shown = [(secret_text(name, ui["edit"]["text"]), "bold"), ("▏", "accent")]
-            else:
-                shown = [(fit(text, max(10, width - 44)) if text else "not set (enter to add)", "dim" if text else "faint")]
-        rows.append([arrow, (f"{label:<24}", "name_sel" if on else "name")] + shown + [(" ", "normal")])
+    ui["idx"] = min(ui["idx"], len(board.settings_fields()) - 1)
     if ui.get("projects") is not None:
         rows = pr_project_rows(board, len(lines) - HEADER_ROWS - 8)
-    _paste(lines, _box(rows, width, len(lines) - HEADER_ROWS, "settings · PR projects" if ui.get("projects") is not None else "settings"), width)
+        _paste(lines, _box(rows, width, len(lines) - HEADER_ROWS, "settings · PR projects"), width)
+        return
+    room = max(3, len(lines) - HEADER_ROWS - 2)
+    blank: list[Seg] = [("", "normal")]
+    rows: list[list[Seg]] = []
+    sel_row, i = 0, 0
+    for g, (heading, fields) in enumerate(SETTINGS_GROUPS):
+        if g:
+            rows.append(blank)
+        rows.append([(" " + heading, "accent")])
+        for name, label, _ in fields:
+            on = i == ui["idx"]
+            value, note = _setting_value(board, name, width)
+            if note:
+                value = value + [(" " * max(0, SETTINGS_VALUE_WIDTH - seg_width(value)), "normal"), ("  " + note, "faint")]
+            if on:
+                sel_row = len(rows)
+            rows.append([(" ▸ " if on else "   ", "accent"), (f"{label:<{SETTINGS_LABEL_WIDTH}}", "name_sel" if on else "name")] + value + [(" ", "normal")])
+            i += 1
+    if len(rows) > room:  # a short screen drops the gaps between groups first, then scrolls to keep the chosen row in sight
+        sel_row -= sum(1 for r in rows[:sel_row] if r is blank)
+        rows = [r for r in rows if r is not blank]
+    title = "settings"
+    if len(rows) > room:
+        top = max(0, min(sel_row - room // 2, len(rows) - room))
+        rows = rows[top : top + room]
+        title = f"settings · {ui['idx'] + 1} of {i}"  # says there is more above or below
+    rows = [_clip(r, width - 4) for r in rows]  # a long note is cut at the box's edge
+    _paste(lines, _box(rows, width, len(lines) - HEADER_ROWS, title), width)
 
 
 def secret_text(field_name: str, text: str) -> str:
