@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.40.0"
+__version__ = "0.41.0"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -1258,7 +1258,7 @@ HELP_COMMON_END = [
     ("alt+← / alt+→", "the tab to the left / right: Sessions, Review queue, My PRs, Mentions (a click on a tab works too)"),
     ("(numbers)", "after a tab, in order. Sessions: awaiting · working · idle · done. Review queue: to review. My PRs: conflicts + CI failing · changes + threads · ready to merge. Mentions: waiting on you. A zero is not shown. Red broken, yellow waits on you, green good, orange working, gray idle"),
     ("ctrl+l", "refresh pull requests now (on the Mentions tab: load Jira and Confluence now)"),
-    ("ctrl+s", "settings: PR refresh interval, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation"),
+    ("ctrl+s", "settings: PR refresh interval, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation, update on start"),
 ]
 # What the "?" overlay lists, per view: only keys that do something in the view you are looking at.
 HELP_BY_VIEW: dict[str, list[tuple[str, str]]] = {
@@ -2350,7 +2350,7 @@ class Board:
         return [("refresh", "PR refresh"), ("pr_projects", "PR projects"), ("drafts", "Include drafts"), ("age", "Review queue age"), ("rereview", "Auto re-review"), ("review_cmd", "Review command"), ("review_cmd_gl", "GitLab review prompt"), ("team_reviews", "Team reviews"), ("autofix", "Auto fix conflicts"),
                 ("atl_site", "Atlassian site"), ("atl_email", "Atlassian e-mail"), ("atl_token", "Atlassian API token"), ("mention_refresh", "Mentions refresh"),
                 ("first_load", "Mentions first load"), ("reply_folders", "Reply folders"), ("reply_cmd", "Reply prompt"),
-                ("dictate_record", "Dictation recorder"), ("dictate_cmd", "Dictation command")]
+                ("dictate_record", "Dictation recorder"), ("dictate_cmd", "Dictation command"), ("update_on_start", "Update on start")]
 
     def setting_text(self, name: str) -> str:
         s = self.meta.settings
@@ -2454,6 +2454,8 @@ class Board:
             self.meta.set_setting("auto_rereview", None if not self.auto_rereview() else False)  # on unless turned off
         elif name == "autofix" and key in ("enter", "space", "left", "right"):
             self.meta.set_setting("auto_fix_conflicts", None if not self.auto_fix_conflicts() else False)  # on unless turned off
+        elif name == "update_on_start" and key in ("enter", "space", "left", "right"):
+            self.meta.set_setting("update_on_start", not self.meta.settings.get("update_on_start") or None)  # off unless turned on
         elif name == "age" and key in ("left", "right", "enter", "space"):
             i = REVIEW_AGE_CHOICES.index(self.review_age_days())
             days = REVIEW_AGE_CHOICES[(i + (-1 if key == "left" else 1)) % len(REVIEW_AGE_CHOICES)]
@@ -2467,7 +2469,7 @@ class Board:
             i = FIRST_LOAD_CHOICES.index(self.first_load_days())
             days = FIRST_LOAD_CHOICES[(i + (-1 if key == "left" else 1)) % len(FIRST_LOAD_CHOICES)]
             self.meta.set_setting("mention_first_load_days", None if days == DEFAULT_FIRST_LOAD else days)
-        elif key == "enter" and name not in ("refresh", "drafts", "age", "rereview", "autofix", "pr_projects", "team_reviews", "mention_refresh", "first_load"):
+        elif key == "enter" and name not in ("refresh", "drafts", "age", "rereview", "autofix", "pr_projects", "team_reviews", "mention_refresh", "first_load", "update_on_start"):
             ui["edit"] = {"field": name, "text": self.setting_text(name)}
         return None
 
@@ -3373,6 +3375,9 @@ def _overlay_settings(board: Board, lines: list[Line], width: int) -> None:
         elif name == "autofix":
             on_ = board.auto_fix_conflicts()
             shown = [("[x] on" if on_ else "[ ] off", "done" if on_ else "faint"), ("  a session resolves conflicts in your PRs", "faint")]
+        elif name == "update_on_start":
+            on_ = bool(s.get("update_on_start"))
+            shown = [("[x] on" if on_ else "[ ] off", "done" if on_ else "faint"), ("  update Claude Code and the board before it opens", "faint")]
         elif name == "age":
             days = board.review_age_days()
             shown = [("◂ ", "faint"), (f"hide PRs older than {days} days" if days else "show every PR", "bold"), (" ▸", "faint")]
@@ -5820,19 +5825,49 @@ def run_doctor() -> int:
     return 1 if fails else 0
 
 
-def update_self(run: Callable = subprocess.run, here: Optional[Path] = None) -> int:
+def update_self(run: Callable = subprocess.run, here: Optional[Path] = None, timeout: Optional[float] = None) -> int:
     """`agent-board --update`: pull the latest version when the board was installed by install.sh (a git checkout)."""
     here = here or Path(__file__).resolve().parent
     if not (here / ".git").exists():
         print("This copy was not installed by install.sh, so it cannot update itself.\n"
               "Re-run the installer, or: pipx upgrade agent-board / pip install --upgrade agent-board")
         return 1
-    proc = run(["git", "-C", str(here), "pull", "--ff-only"], capture_output=True, text=True)
+    try:
+        proc = run(["git", "-C", str(here), "pull", "--ff-only"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"Could not update: {e}")
+        return 1
     print((proc.stdout or proc.stderr).strip())
     if proc.returncode != 0:
         print("Could not update. Re-running the installer replaces the checkout.")
         return 1
     return 0
+
+
+START_UPDATE_TIMEOUT = 120  # seconds per step: a slow network delays the board, it never stops it
+
+
+def update_on_start(run: Callable = subprocess.run, here: Optional[Path] = None) -> bool:
+    """The Update on start setting: `claude update`, then `agent-board --update`. True when the board's own code changed."""
+    here = here or Path(__file__).resolve().parent
+    print("Updating Claude Code…", flush=True)
+    try:
+        proc = run(["claude", "update"], capture_output=True, text=True, timeout=START_UPDATE_TIMEOUT)
+        print((proc.stdout or proc.stderr).strip())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"Could not update Claude Code: {e}")
+    if not (here / ".git").exists():
+        return False  # a pip / pipx install updates through its package manager
+    print("Updating agent-board…", flush=True)
+    before = _git_head(run, here)
+    return update_self(run, here, timeout=START_UPDATE_TIMEOUT) == 0 and _git_head(run, here) != before
+
+
+def _git_head(run: Callable, here: Path) -> str:
+    try:
+        return run(["git", "-C", str(here), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -5866,6 +5901,10 @@ def main(argv: list[str]) -> int:
     if not sys.stdout.isatty():
         print(f"{APP_NAME} needs a terminal (use --dump for a plain-text snapshot)", file=sys.stderr)
         return 2
+    if not args.demo and not os.environ.get("AGENT_BOARD_UPDATED") and Meta().settings.get("update_on_start"):
+        if update_on_start():  # new code on disk: start again so it is the one that runs
+            os.environ["AGENT_BOARD_UPDATED"] = "1"  # once per start, even if the pull keeps finding more
+            os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0]), *argv])
     sys.stdout.write(f"\x1b]2;{APP_MARK} {APP_NAME}\x07")  # the terminal window title
     sys.stdout.flush()
     curses.wrapper(main_loop, args.demo)

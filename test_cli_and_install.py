@@ -174,6 +174,93 @@ class SelfUpdate(unittest.TestCase):
             self.assertEqual(ab.update_self(run=run, here=here), 1)
 
 
+class UpdateOnStart(unittest.TestCase):
+    def fake(self, heads, fail=()):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[0] in fail:
+                raise FileNotFoundError(cmd[0])
+            if cmd[-2:] == ["rev-parse", "HEAD"]:
+                return SimpleNamespace(returncode=0, stdout=heads.pop(0), stderr="")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        return run, calls
+
+    def checkout(self):
+        here = Path(tempfile.mkdtemp())
+        (here / ".git").mkdir()
+        return here
+
+    def test_updates_claude_code_then_the_board(self):
+        run, calls = self.fake(["a\n", "b\n"])
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertTrue(ab.update_on_start(run=run, here=self.checkout()))
+        self.assertEqual(calls[0], ["claude", "update"])
+        self.assertIn("pull", calls[2])
+
+    def test_no_new_commit_needs_no_restart(self):
+        run, _ = self.fake(["a\n", "a\n"])
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertFalse(ab.update_on_start(run=run, here=self.checkout()))
+
+    def test_a_missing_claude_still_updates_the_board(self):
+        run, calls = self.fake(["a\n", "b\n"], fail=("claude",))
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            self.assertTrue(ab.update_on_start(run=run, here=self.checkout()))
+        self.assertIn("Could not update Claude Code", out.getvalue())
+
+    def test_a_copy_that_is_not_a_checkout_only_updates_claude_code(self):
+        run, calls = self.fake([])
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertFalse(ab.update_on_start(run=run, here=Path(tempfile.mkdtemp())))
+        self.assertEqual(calls, [["claude", "update"]])
+
+    def test_a_timed_out_pull_is_reported_not_raised(self):
+        def run(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertEqual(ab.update_self(run=run, here=self.checkout(), timeout=1), 1)
+
+    def start(self, setting, changed, env=None):
+        meta = ab.Meta(Path(tempfile.mkdtemp()) / "meta.json")
+        meta.set_setting("update_on_start", setting)
+        upd, execv = mock.Mock(return_value=changed), mock.Mock()
+        out = io.StringIO()
+        out.isatty = lambda: True
+        with mock.patch.object(ab, "Meta", lambda: meta), mock.patch.object(ab, "update_on_start", upd), \
+                mock.patch.object(ab.os, "execv", execv), mock.patch.object(ab.curses, "wrapper"), \
+                mock.patch.dict(os.environ, env or {}), mock.patch.object(sys, "stdout", out):
+            if not env:
+                os.environ.pop("AGENT_BOARD_UPDATED", None)
+            ab.main([])
+        return upd, execv
+
+    def test_start_restarts_only_when_the_board_changed(self):
+        upd, execv = self.start(True, True)
+        upd.assert_called_once()
+        execv.assert_called_once()
+        self.assertEqual(self.start(True, False)[1].call_count, 0)
+
+    def test_start_skips_updates_when_off_or_already_restarted(self):
+        self.assertEqual(self.start(None, True)[0].call_count, 0)
+        self.assertEqual(self.start(True, True, {"AGENT_BOARD_UPDATED": "1"})[0].call_count, 0)
+
+    def test_the_setting_is_off_by_default_and_toggles(self):
+        b = ab.Board(ab.Meta(Path(tempfile.mkdtemp()) / "meta.json"), "/srv/www")
+        b.handle("ctrl+s", "")
+        names = [n for n, _ in b.settings_fields()]
+        b.settingsui["idx"] = names.index("update_on_start")
+        text = "\n".join(ab.plain(line) for line in ab.compose(b, 120, 40)[0])
+        self.assertIn("[ ] off", text.split("Update on start")[1].splitlines()[0])
+        b.handle("enter", "")
+        self.assertTrue(b.meta.settings.get("update_on_start"))
+        b.handle("space", "")
+        self.assertNotIn("update_on_start", b.meta.settings)
+
+
 @unittest.skipUnless(shutil.which("git") and shutil.which("sh"), "needs git and sh")
 class Installer(unittest.TestCase):
     """Runs the real install.sh in a throwaway home directory, from a local copy of the project."""
