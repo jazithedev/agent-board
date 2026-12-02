@@ -1,7 +1,7 @@
 """Pull requests for agent-board: what you still have to review, and where your own PRs stand.
 
-GitHub goes through one `gh api graphql` request per refresh: your open PRs and the PRs that request your
-review, with their review state, merge state and checks. GitLab goes through `glab api`.
+GitHub goes through two `gh api graphql` requests per refresh: your open PRs and the PRs that request your
+review, with their review state, merge state and checks; then the PRs your team or a dismissed approval keeps on you. GitLab goes through `glab api`.
 Every call is read-only. All process access goes through one injectable `run`.
 """
 from __future__ import annotations
@@ -365,10 +365,10 @@ def glab(run: Runner, endpoint: str, home: str) -> object:
 _PR_FIELDS = "number title url createdAt updatedAt isDraft repository { nameWithOwner } author { login }"
 _PEOPLE = """reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
       latestReviews(first: 20) { nodes { state author { __typename login } } }"""
-_REVIEW_HISTORY = """approvals: reviews(states: APPROVED, last: 50) { nodes { author { login } } }
-      dismissals: timelineItems(itemTypes: [REVIEW_DISMISSED_EVENT], last: 50) {
+_REVIEW_HISTORY = """approvals: reviews(states: APPROVED, last: 20) { nodes { author { login } } }
+      dismissals: timelineItems(itemTypes: [REVIEW_DISMISSED_EVENT], last: 20) {
         nodes { ... on ReviewDismissedEvent { previousReviewState review { author { login } } } } }"""
-_REQUESTS = """requests: timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 50) {
+_REQUESTS = """requests: timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 20) {
         nodes { ... on ReviewRequestedEvent { requestedReviewer { ... on User { login } ... on Team { slug organization { login } } } } } }"""
 GITHUB_QUERY = f"""query {{
   viewer {{ login }}
@@ -385,32 +385,32 @@ GITHUB_QUERY = f"""query {{
 }}"""
 
 
-def github_query(repos: list[str], since: Optional[str]) -> str:
-    """GITHUB_QUERY, plus the open PRs of these repositories you reviewed, and (when `since` is given) all the others with
-    their review-request history.
+def github_extra_query(repos: list[str], since: Optional[str]) -> Optional[str]:
+    """The open PRs of these repositories you reviewed, and (when `since` is given) all the others with their review-request
+    history; None when there are no repositories. Kept out of GITHUB_QUERY: together they ran into GitHub's 10 s limit (HTTP 502).
 
     GitHub drops a review request once you review, and a team's once any member reviews; new commits that dismiss your
     approval do not bring yours back, and a PR asked of your team leaves review-requested:@me as soon as a teammate
     approves. Your reviews and the request history still show both."""
     if not repos:
-        return GITHUB_QUERY
+        return None
     repo_scope = " ".join(f"repo:{r}" for r in repos)
-    extra = f"""
-  dismissed: search(query: "is:pr is:open archived:false -author:@me reviewed-by:@me {repo_scope} sort:updated-desc", type: ISSUE, first: 100) {{
+    body = f"""
+  dismissed: search(query: "is:pr is:open archived:false -author:@me reviewed-by:@me {repo_scope} sort:updated-desc", type: ISSUE, first: 50) {{
     nodes {{ ... on PullRequest {{ {_PR_FIELDS} headRefOid
       {_PEOPLE}
       {_REVIEW_HISTORY} }} }}
   }}"""
     if since is not None:
         scope = repo_scope + (f" created:>={since}" if since else "")
-        extra += f"""
-  team: search(query: "is:pr is:open archived:false -author:@me -reviewed-by:@me {scope} sort:updated-desc", type: ISSUE, first: 100) {{
+        body += f"""
+  team: search(query: "is:pr is:open archived:false -author:@me -reviewed-by:@me {scope} sort:updated-desc", type: ISSUE, first: 50) {{
     nodes {{ ... on PullRequest {{ {_PR_FIELDS} headRefOid
       {_PEOPLE}
       {_REVIEW_HISTORY}
       {_REQUESTS} }} }}
   }}"""
-    return GITHUB_QUERY[: GITHUB_QUERY.rstrip().rfind("}")] + extra.lstrip("\n") + "\n}"
+    return "query {" + body + "\n}"
 
 
 def my_teams(run: Runner) -> set[str]:
@@ -432,12 +432,26 @@ def asked_of(node: dict, me: str, teams: set[str]) -> bool:
             return True
     return False
 MERGE_TRIES = 3  # GitHub works merge states out lazily: a cold query reports UNKNOWN, the next one the real value
+GATEWAY_TRIES = 2  # a 502/503/504 is GitHub timing out or busy; the same query often goes through a moment later
+_GATEWAY = re.compile(r"HTTP 50[234]")
+
+
+def _graphql(run: Runner, query: str, sleep: Callable[[float], None]) -> dict:
+    for attempt in range(GATEWAY_TRIES):
+        try:
+            return (_json(run, ["gh", "api", "graphql", "-f", f"query={query}"]) or {}).get("data") or {}
+        except FetchError as exc:
+            if attempt == GATEWAY_TRIES - 1 or not _GATEWAY.search(str(exc)):
+                raise
+            sleep(2.0)
+    return {}
 
 
 def fetch_github(
     remotes: dict[str, Remote], settings: dict, run: Runner, errors: list[str], sleep: Callable[[float], None] = time.sleep, now: Optional[float] = None
 ) -> tuple[list[MyPr], list[ReviewPr]]:
-    """Your open PRs and the PRs that request your review, in one request (asked again while merge states are unknown)."""
+    """Your open PRs and the PRs that request your review (asked again while merge states are unknown), then the ones
+    your team or a dismissed approval keeps on you, in a second request."""
     scope = {r.repo.lower() for r in remotes.values() if r.provider == "github"}
     if not scope:
         return [], []
@@ -447,10 +461,9 @@ def fetch_github(
     since = None
     if keep_team and teams:
         since = datetime.fromtimestamp((now or time.time()) - int(days) * 86400, tz=timezone.utc).strftime("%Y-%m-%d") if days else ""
-    query = github_query(sorted(scope), since)
     try:
         for attempt in range(MERGE_TRIES):
-            data = (_json(run, ["gh", "api", "graphql", "-f", f"query={query}"]) or {}).get("data") or {}
+            data = _graphql(run, GITHUB_QUERY, sleep)
             mine_nodes = [n for n in _nodes(data.get("mine")) if n.get("number")]
             if attempt == MERGE_TRIES - 1 or not any(n.get("mergeStateStatus") == "UNKNOWN" for n in mine_nodes):
                 break
@@ -458,6 +471,12 @@ def fetch_github(
         me = _login(data.get("viewer"))
         mine = [github_my_pr(n) for n in mine_nodes]
         review = [github_review_pr(n, me) for n in _nodes(data.get("review")) if n.get("number")]
+    except (FetchError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        errors.append(f"GitHub (pull requests): {exc}")
+        return [], []
+    try:  # a failure here leaves your PRs and the direct requests on screen
+        extra = github_extra_query(sorted(scope), since)
+        data = _graphql(run, extra, sleep) if extra else {}
         listed = {p.key for p in review}
         for n in _nodes(data.get("dismissed")):  # new commits dismissed your approval and nobody asked again
             if n.get("number") and _login(n.get("author")) != me and _reviews(n).get(me) == "DISMISSED" and me in approvers(n):
@@ -472,8 +491,7 @@ def fetch_github(
                     review.append(p)
                     listed.add(p.key)
     except (FetchError, AttributeError, KeyError, TypeError, ValueError) as exc:
-        errors.append(f"GitHub (pull requests): {exc}")
-        return [], []
+        errors.append(f"GitHub (team and dismissed reviews): {exc}")
     include_drafts = bool(settings.get("include_drafts"))
     return ([p for p in mine if p.repo.lower() in scope],
             [p for p in review if p.repo.lower() in scope and (include_drafts or not p.draft)])

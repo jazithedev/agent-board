@@ -24,7 +24,7 @@ pytest is not used. Tests import the modules from the repo root, so run them fro
 Three modules, all listed in `pyproject.toml` `py-modules` (a test fails if a new top-level module is missing from it):
 
 - `agent_board.py`: everything else, split into `# ───── section ─────` banners (tags, model, metadata, usage, limits, disk, board state, rendering, attach, curses shell, demo data and CLI).
-- `pullrequests.py` (imported as `prs`): fetching and modelling PRs/MRs. `MyPr` (your PRs; its `group` property picks the My PRs section: attention / ready / waiting / draft) and `ReviewPr` (review queue). GitHub is a single `gh api graphql` request per refresh; GitLab goes through `glab api`. It also holds the write commands (`approve`, `merge_command` / `merge`).
+- `pullrequests.py` (imported as `prs`): fetching and modelling PRs/MRs. `MyPr` (your PRs; its `group` property picks the My PRs section: attention / ready / waiting / draft) and `ReviewPr` (review queue). GitHub is two `gh api graphql` requests per refresh (your PRs and direct review requests, then team and dismissed reviews; one query timed out with HTTP 502); GitLab goes through `glab api`. It also holds the write commands (`approve`, `merge_command` / `merge`).
 - `slash.py`: the `/` completion catalog (built-in commands plus skills and commands found on disk).
 
 ### The state / render / effect split

@@ -168,6 +168,7 @@ class FakeWorld:
         self.teams = []  # "org/slug" lines from gh api user/teams
         self.team = []  # the team search's PRs, with their review-request history
         self.dismissed = []  # the search for PRs you reviewed, where your approval may have been dismissed
+        self.gh_errors = []  # ("main" | "extra", stderr): the next GraphQL answers of that request that fail
 
     def __call__(self, cmd, **kw):
         self.calls.append(cmd)
@@ -178,12 +179,18 @@ class FakeWorld:
         if key == "gh" and cmd[2] == "user/teams":
             return ok("\n".join(self.teams) + ("\n" if self.teams else ""))
         if key == "gh":
+            which = "main" if "mine: search(" in cmd[-1] else "extra"
+            failing = next((e for e in self.gh_errors if e[0] == which), None)
+            if failing:
+                self.gh_errors.remove(failing)
+                return SimpleNamespace(returncode=1, stdout="", stderr=failing[1])
+            if which == "extra":
+                return ok({"data": {"team": {"nodes": self.team}, "dismissed": {"nodes": self.dismissed}}})
             mine = self.mine
             if self.merge_unknown_for:
                 self.merge_unknown_for -= 1
                 mine = [{**n, "mergeStateStatus": "UNKNOWN"} for n in mine]
-            return ok({"data": {"viewer": {"login": "me"}, "mine": {"nodes": mine}, "review": {"nodes": self.review}, "team": {"nodes": self.team},
-                                "dismissed": {"nodes": self.dismissed}}})
+            return ok({"data": {"viewer": {"login": "me"}, "mine": {"nodes": mine}, "review": {"nodes": self.review}}})
         endpoint = cmd[-1]
         if endpoint == "user":
             return ok({"username": "me"})
@@ -230,14 +237,42 @@ class Fetching(unittest.TestCase):
         self.assertEqual([p.number for p in data.review], [5])
         self.assertEqual(data.errors, [])
 
-    def test_one_github_request_carries_both_lists_and_no_plugin_script_runs(self):
+    def graphql_calls(self):
+        return [c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]]
+
+    def test_two_github_requests_carry_the_lists_and_no_plugin_script_runs(self):
         self.world.mine = [mine_node("octo/live-chat", 1)]
         self.world.review = [review_node("octo/live-chat", 5)]
         self.fetch()
-        github = [c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]]
-        self.assertEqual(len(github), 1)
-        self.assertEqual(github[0][:3], ["gh", "api", "graphql"])
+        main, extra = self.graphql_calls()  # one query with every search ran past GitHub's 10 s limit (HTTP 502)
+        self.assertIn("mine: search(", main[-1])
+        self.assertNotIn("dismissed: search(", main[-1])
+        self.assertIn("dismissed: search(", extra[-1])
         self.assertFalse(any(c[0] == "python3" for c in self.world.calls))
+
+    def test_a_gateway_error_is_asked_again_once(self):
+        self.world.mine = [mine_node("octo/live-chat", 1)]
+        self.world.gh_errors = [("main", "HTTP 502: Bad Gateway\n")]
+        data = self.fetch()
+        self.assertEqual(([p.number for p in data.mine], data.errors), ([1], []))
+        self.assertEqual((len(self.graphql_calls()), self.slept), (3, [2.0]))
+
+    def test_a_second_gateway_error_is_reported(self):
+        self.world.gh_errors = [("main", "HTTP 502: Bad Gateway\n"), ("main", "HTTP 502: Bad Gateway\n")]
+        self.assertEqual(self.fetch().errors, ["GitHub (pull requests): HTTP 502: Bad Gateway"])
+
+    def test_other_errors_are_not_asked_again(self):
+        self.world.gh_errors = [("main", "HTTP 401: Bad credentials\n")]
+        self.assertEqual(self.fetch().errors, ["GitHub (pull requests): HTTP 401: Bad credentials"])
+        self.assertEqual(len(self.graphql_calls()), 1)
+
+    def test_a_failing_second_request_keeps_your_prs_and_direct_requests(self):
+        self.world.mine = [mine_node("octo/live-chat", 1)]
+        self.world.review = [review_node("octo/live-chat", 5)]
+        self.world.gh_errors = [("extra", "HTTP 502: Bad Gateway\n")] * 2
+        data = self.fetch()
+        self.assertEqual(([p.number for p in data.mine], [p.number for p in data.review]), ([1], [5]))
+        self.assertEqual(data.errors, ["GitHub (team and dismissed reviews): HTTP 502: Bad Gateway"])
 
     def test_stacks_are_linked_by_branch(self):
         self.world.mine = [mine_node("octo/live-chat", 1, headRefName="a"), mine_node("octo/live-chat", 2, headRefName="b", baseRefName="a")]
@@ -248,7 +283,7 @@ class Fetching(unittest.TestCase):
         self.world.merge_unknown_for = 1
         data = self.fetch()
         self.assertEqual(data.mine[0].merge, "clean")
-        self.assertEqual(len([c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]]), 2)
+        self.assertEqual(len(self.graphql_calls()), 3)  # the main request twice, then the second one
         self.assertEqual(self.slept, [1.0])
 
     def test_merge_states_still_unknown_after_three_tries_are_shown_as_unknown(self):
@@ -256,7 +291,7 @@ class Fetching(unittest.TestCase):
         self.world.merge_unknown_for = 5
         data = self.fetch()
         self.assertEqual(data.mine[0].merge, "unknown")
-        self.assertEqual(len([c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]]), 3)
+        self.assertEqual(len(self.graphql_calls()), 4)
 
     def test_github_is_not_queried_when_no_project_is_on_github(self):
         self.projects = {"/srv/www/scum-map": pr.Remote("gitlab", "scum-map/scum-map")}
@@ -424,7 +459,7 @@ class TeamReviews(unittest.TestCase):
         self.world.team = [self.team_node(7)]
         [p] = self.fetch().review
         self.assertEqual((p.number, p.flags), (7, ("teammate-approved",)))
-        query = next(c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"])[-1]
+        query = [c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]][-1][-1]
         self.assertIn("team: search(", query)
         self.assertIn("repo:octo/live-chat", query)
         self.assertIn("-reviewed-by:@me", query)
@@ -446,11 +481,11 @@ class TeamReviews(unittest.TestCase):
         self.world.teams = []
         self.world.calls.clear()
         self.assertEqual(self.fetch().review, [])
-        self.assertNotIn("team: search(", next(c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"])[-1])
+        self.assertNotIn("team: search(", [c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]][-1][-1])
 
     def test_showing_every_pr_drops_the_age_bound(self):
         self.fetch(review_max_age_days=0)
-        query = next(c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"])[-1]
+        query = [c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]][-1][-1]
         self.assertIn("team: search(", query)
         self.assertNotIn("created:>=", query)
 
@@ -473,7 +508,7 @@ class DismissedApprovals(unittest.TestCase):
         self.world.dismissed = [self.node(29)]
         [p] = self.fetch().review
         self.assertEqual((p.number, p.approved_before, p.approved_by_me, p.needs_reapproval), (29, True, False, True))
-        query = next(c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"])[-1]
+        query = [c for c in self.world.calls if c[:3] == ["gh", "api", "graphql"]][-1][-1]
         self.assertIn("dismissed: search(", query)
         self.assertIn("reviewed-by:@me repo:octo/live-chat", query)
 
