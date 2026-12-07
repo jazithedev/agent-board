@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.42.0"
+__version__ = "0.42.1"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -1294,7 +1294,7 @@ HELP_BY_VIEW: dict[str, list[tuple[str, str]]] = {
         ("← / → / click", "move the caret in the prompt; ctrl+← / ctrl+→ by word, home / end to the ends"),
         ("delete / ctrl+w", "delete the character after the caret / the word before it (alt+backspace too)"),
         ("ctrl+v / ctrl+j", "paste from the clipboard / new line; long pastes become [Pasted text] chips"),
-        ("ctrl+n", "dictate: start recording, press again to stop; the words show dimmed at the caret while you speak (the recorder, speech-to-text command and language are in ctrl+s; it says what to install when one is missing)"),
+        ("ctrl+n", "dictate: start recording, press again to stop; the words show at the caret while you speak (the recorder, speech-to-text command and language are in ctrl+s; it says what to install when one is missing)"),
         ("ctrl+x / ctrl+y", "with a prompt typed and no session selected: cut / copy the prompt"),
         ("ctrl+p", "choose the project a new session starts in: every project you have used Claude Code in is listed; ctrl+t inside pins one"),
         ("ctrl+e", "choose the model new sessions use (alias or any model id)"),
@@ -1435,7 +1435,7 @@ class Board:
         self.dictation: Optional[str] = None  # "recording" while the microphone is open, "transcribing" while the text is made
         self.dictate: dict = {}  # the recorder process and its audio file while recording
         self.dictated = ""  # text a background transcription finished; the next tick puts it in the prompt
-        self.live = ""  # the words heard so far while dictating, drawn dimmed at the caret until the final text replaces them
+        self.live = ""  # the words heard so far while dictating, drawn at the caret until the final text replaces them
         self.levels: list[float] = []  # how loud the last moments of the recording were (0 to 1), newest last, drawn as a waveform
         self.last_click: Optional[tuple[str, float]] = None  # (session id, when) of the last click on a session row
         self.busy: dict[str, str] = {}  # session id -> "removing…" / "stopping…" while that runs in the background
@@ -2798,7 +2798,7 @@ class Board:
         self.levels = (self.levels + [level])[-WAVE_WIDTH:]
 
     def live_prompt(self) -> tuple[str, int, Optional[tuple[int, int]]]:
-        """The prompt as drawn: (text, caret, dimmed span). While dictating, the words heard so far sit at the caret, which follows them."""
+        """The prompt as drawn: (text, caret, span of the heard words). While dictating, the words heard so far sit at the caret, which follows them."""
         if not self.live:
             return self._input, self.cursor, None
         before, after = self._input[: self.cursor], self._input[self.cursor :]
@@ -3672,7 +3672,7 @@ def prompt_area(board: Board, width: int, inner: int, max_rows: int) -> tuple[li
     hit, top = None, 0
     if text:
         board.prompt_widths = (inner - seg_width(pre) - seg_width(right) - 2, inner - seg_width(pre) - 1)
-        rows, (caret_row, caret_col), bounds = prompt_wrap(text, cursor, *board.prompt_widths, "bold" if board.sel is None else "dim", heard)
+        rows, (caret_row, caret_col), bounds = prompt_wrap(text, cursor, *board.prompt_widths, "bold" if board.sel is None else "dim")  # in the typed text's colour: dimmed was hard to read
         top = max(0, min(caret_row - max_rows + 1, len(rows) - max_rows))  # a prompt taller than the room scrolls with its caret
         shown = rows[top : top + max_rows]
         if not heard:  # the words still being heard are not the prompt's text: no clicks into them
@@ -3839,18 +3839,15 @@ def prompt_window(text: str, cursor: int, width: int, style: str) -> tuple[list[
     return segs, caret_col, bounds
 
 
-def prompt_wrap(text: str, cursor: int, first_width: int, width: int, style: str,
-                faint: Optional[tuple[int, int]] = None) -> tuple[list[list[Seg]], tuple[int, int], list[tuple[int, int, int]]]:
+def prompt_wrap(text: str, cursor: int, first_width: int, width: int, style: str) -> tuple[list[list[Seg]], tuple[int, int], list[tuple[int, int, int]]]:
     """The whole prompt wrapped into rows: (rows of pieces, caret (row, column), [(row, column, text index)]).
 
-    Rows break between words where they can and at every line break; the first row is `first_width` wide, the rest `width`.
-    The text in the `faint` span (start, end) is drawn dimmed: the words dictation has heard so far."""
+    Rows break between words where they can and at every line break; the first row is `first_width` wide, the rest `width`."""
     toks = prompt_tokens(text)
     items: list[tuple[str, str]] = []
     for a, b in toks:
         piece = text[a:b]
-        own = "faint" if faint and faint[0] <= a < faint[1] else style
-        items.append((f" {piece} ", "chip_info") if PASTE_CHIP_RE.fullmatch(piece) else ("" if piece == "\n" else piece, own))
+        items.append((f" {piece} ", "chip_info") if PASTE_CHIP_RE.fullmatch(piece) else ("" if piece == "\n" else piece, style))
     wid = [cell_width(d) for d, _ in items]
     is_space = [text[a:b] == " " for a, b in toks]
     rows: list[list[int]] = [[]]

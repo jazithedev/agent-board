@@ -378,7 +378,7 @@ class LiveText(unittest.TestCase):
         ab.stop_dictation(b, run=said("the whole text")).join(5)
         self.assertEqual(b.dictated, "the whole text")
 
-    def test_the_heard_words_are_drawn_dimmed_at_the_caret_which_follows_them(self):
+    def test_the_heard_words_are_drawn_like_typed_text_at_the_caret_which_follows_them(self):
         b = board()
         for ch in "fix the":
             b.handle("char", ch)
@@ -386,7 +386,7 @@ class LiveText(unittest.TestCase):
         self.assertEqual(b.live_prompt(), ("fix the login bug", 17, (7, 17)))
         lines, caret = ab.compose(b, 80, 20)
         row = next(l for l in lines if "fix the login bug" in ab.plain(l))
-        self.assertIn((" login bug", "faint"), row.segs)
+        self.assertIn(("fix the login bug", "bold"), row.segs)  # one piece, in the typed text's style: dimmed was hard to read
         self.assertEqual(caret[1], 3 + 17)
         self.assertIsNone(b.prompt_hit)  # no clicks into words that are still changing
         self.assertEqual(b.input, "fix the")  # the prompt itself only changes with the final text
