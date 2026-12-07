@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.41.2"
+__version__ = "0.42.0"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -437,7 +437,8 @@ SETTINGS_GROUPS = [  # ctrl+s, grouped by what they act on: (heading, [(field, l
     ("Mentions", [("atl_site", "Atlassian site", "Atlassian site"), ("atl_email", "E-mail", "Atlassian e-mail"), ("atl_token", "API token", "Atlassian API token"),
                   ("mention_refresh", "Refresh", "Mentions refresh"), ("first_load", "First load", "Mentions first load")]),
     ("Replies", [("reply_folders", "Folders", "Reply folders"), ("reply_cmd", "Prompt", "Reply prompt")]),
-    ("Dictation", [("dictate_record", "Recorder", "Dictation recorder"), ("dictate_cmd", "Command", "Dictation command")]),
+    ("Dictation", [("dictate_record", "Recorder", "Dictation recorder"), ("dictate_cmd", "Command", "Dictation command"),
+                   ("dictate_lang", "Language", "Dictation language")]),
     ("Startup", [("update_on_start", "Update on start", "Update on start")]),
 ]
 SETTINGS_LABEL_WIDTH = 20
@@ -1251,6 +1252,8 @@ DICTATE_KEY = "ctrl+n"  # not ctrl+v: that one pastes
 WAVE_WIDTH = 24  # bars of the microphone level shown while recording
 DEFAULT_DICTATE_RECORD = "arecord -q -f S16_LE -r 16000 -c 1 {audio}"  # {audio} is the file the recording is written to
 DEFAULT_DICTATE_COMMAND = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).with_name('dictate.py')))} {{audio}}"  # prints the text on stdout
+LIVE_DICTATE_COMMAND = [sys.executable, str(Path(__file__).with_name("dictate.py")), "--live"]  # the default command's live mode: the text so far while you speak
+DEFAULT_DICTATE_LANGUAGE = "en"  # "auto" lets Whisper guess, which short recordings often get wrong
 
 
 @dataclass
@@ -1271,7 +1274,7 @@ HELP_COMMON_END = [
     ("alt+← / alt+→", "the tab to the left / right: Sessions, Review queue, My PRs, Mentions (a click on a tab works too)"),
     ("(numbers)", "after a tab, in order. Sessions: awaiting · working · idle · done. Review queue: to review. My PRs: conflicts + CI failing · changes + threads · ready to merge. Mentions: waiting on you. A zero is not shown. Red broken, yellow waits on you, green good, orange working, gray idle"),
     ("ctrl+l", "refresh pull requests now (on the Mentions tab: load Jira and Confluence now)"),
-    ("ctrl+s", "settings: PR refresh interval, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation, update on start"),
+    ("ctrl+s", "settings: PR refresh interval, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation (recorder, command, language), update on start"),
 ]
 # What the "?" overlay lists, per view: only keys that do something in the view you are looking at.
 HELP_BY_VIEW: dict[str, list[tuple[str, str]]] = {
@@ -1291,7 +1294,7 @@ HELP_BY_VIEW: dict[str, list[tuple[str, str]]] = {
         ("← / → / click", "move the caret in the prompt; ctrl+← / ctrl+→ by word, home / end to the ends"),
         ("delete / ctrl+w", "delete the character after the caret / the word before it (alt+backspace too)"),
         ("ctrl+v / ctrl+j", "paste from the clipboard / new line; long pastes become [Pasted text] chips"),
-        ("ctrl+n", "dictate: start recording, press again to stop; the text lands at the caret (the recorder and speech-to-text command are in ctrl+s; it says what to install when one is missing)"),
+        ("ctrl+n", "dictate: start recording, press again to stop; the words show dimmed at the caret while you speak (the recorder, speech-to-text command and language are in ctrl+s; it says what to install when one is missing)"),
         ("ctrl+x / ctrl+y", "with a prompt typed and no session selected: cut / copy the prompt"),
         ("ctrl+p", "choose the project a new session starts in: every project you have used Claude Code in is listed; ctrl+t inside pins one"),
         ("ctrl+e", "choose the model new sessions use (alias or any model id)"),
@@ -1432,6 +1435,7 @@ class Board:
         self.dictation: Optional[str] = None  # "recording" while the microphone is open, "transcribing" while the text is made
         self.dictate: dict = {}  # the recorder process and its audio file while recording
         self.dictated = ""  # text a background transcription finished; the next tick puts it in the prompt
+        self.live = ""  # the words heard so far while dictating, drawn dimmed at the caret until the final text replaces them
         self.levels: list[float] = []  # how loud the last moments of the recording were (0 to 1), newest last, drawn as a waveform
         self.last_click: Optional[tuple[str, float]] = None  # (session id, when) of the last click on a session row
         self.busy: dict[str, str] = {}  # session id -> "removing…" / "stopping…" while that runs in the background
@@ -2381,6 +2385,8 @@ class Board:
             return s.get("dictate_record", DEFAULT_DICTATE_RECORD)
         if name == "dictate_cmd":
             return s.get("dictate_command", DEFAULT_DICTATE_COMMAND)
+        if name == "dictate_lang":
+            return dictation_language(s)
         return ""
 
     def _commit_setting(self, name: str, text: str) -> None:
@@ -2401,6 +2407,8 @@ class Board:
             self.meta.set_setting("dictate_record", None if text in ("", DEFAULT_DICTATE_RECORD) else text)
         elif name == "dictate_cmd":
             self.meta.set_setting("dictate_command", None if text in ("", DEFAULT_DICTATE_COMMAND) else text)
+        elif name == "dictate_lang":
+            self.meta.set_setting("dictate_language", text.lower() or None)
 
     def _handle_pr_projects(self, key: str, ch: str) -> None:
         """The PR projects list inside settings: space or enter ticks a project, d goes back to the default, esc returns."""
@@ -2788,6 +2796,15 @@ class Board:
 
     def add_level(self, level: float) -> None:
         self.levels = (self.levels + [level])[-WAVE_WIDTH:]
+
+    def live_prompt(self) -> tuple[str, int, Optional[tuple[int, int]]]:
+        """The prompt as drawn: (text, caret, dimmed span). While dictating, the words heard so far sit at the caret, which follows them."""
+        if not self.live:
+            return self._input, self.cursor, None
+        before, after = self._input[: self.cursor], self._input[self.cursor :]
+        lead = " " if before and not before[-1].isspace() else ""
+        a, b = len(before), len(before) + len(lead) + len(self.live)
+        return before + lead + self.live + (" " if after and not after[0].isspace() else "") + after, b, (a, b)
 
     def _apply_dictated(self) -> None:
         """Puts the finished transcription at the caret, set off from the word before it."""
@@ -3649,15 +3666,17 @@ def prompt_area(board: Board, width: int, inner: int, max_rows: int) -> tuple[li
         [model_seg, (" ", "faint")],
     ]
     placeholder = "describe a task for a new session"
-    room = inner - seg_width(pre) - (seg_width(prompt_segs(board.input, "bold")) if board.input else cell_width(placeholder)) - 2
+    text, cursor, heard = board.live_prompt()
+    room = inner - seg_width(pre) - (seg_width(prompt_segs(text, "bold")) if text else cell_width(placeholder)) - 2
     right = next((o for o in options if seg_width(o) <= room), options[-1])
     hit, top = None, 0
-    if board.input:
+    if text:
         board.prompt_widths = (inner - seg_width(pre) - seg_width(right) - 2, inner - seg_width(pre) - 1)
-        rows, (caret_row, caret_col), bounds = prompt_wrap(board.input, board.cursor, *board.prompt_widths, "bold" if board.sel is None else "dim")
+        rows, (caret_row, caret_col), bounds = prompt_wrap(text, cursor, *board.prompt_widths, "bold" if board.sel is None else "dim", heard)
         top = max(0, min(caret_row - max_rows + 1, len(rows) - max_rows))  # a prompt taller than the room scrolls with its caret
         shown = rows[top : top + max_rows]
-        hit = (seg_width(pre), [(r - top, c, i) for r, c, i in bounds if top <= r < top + len(shown)])
+        if not heard:  # the words still being heard are not the prompt's text: no clicks into them
+            hit = (seg_width(pre), [(r - top, c, i) for r, c, i in bounds if top <= r < top + len(shown)])
         caret_row -= top
     else:
         rows = shown = [[(placeholder, "faint")]]
@@ -3820,15 +3839,18 @@ def prompt_window(text: str, cursor: int, width: int, style: str) -> tuple[list[
     return segs, caret_col, bounds
 
 
-def prompt_wrap(text: str, cursor: int, first_width: int, width: int, style: str) -> tuple[list[list[Seg]], tuple[int, int], list[tuple[int, int, int]]]:
+def prompt_wrap(text: str, cursor: int, first_width: int, width: int, style: str,
+                faint: Optional[tuple[int, int]] = None) -> tuple[list[list[Seg]], tuple[int, int], list[tuple[int, int, int]]]:
     """The whole prompt wrapped into rows: (rows of pieces, caret (row, column), [(row, column, text index)]).
 
-    Rows break between words where they can and at every line break; the first row is `first_width` wide, the rest `width`."""
+    Rows break between words where they can and at every line break; the first row is `first_width` wide, the rest `width`.
+    The text in the `faint` span (start, end) is drawn dimmed: the words dictation has heard so far."""
     toks = prompt_tokens(text)
     items: list[tuple[str, str]] = []
     for a, b in toks:
         piece = text[a:b]
-        items.append((f" {piece} ", "chip_info") if PASTE_CHIP_RE.fullmatch(piece) else ("" if piece == "\n" else piece, style))
+        own = "faint" if faint and faint[0] <= a < faint[1] else style
+        items.append((f" {piece} ", "chip_info") if PASTE_CHIP_RE.fullmatch(piece) else ("" if piece == "\n" else piece, own))
     wid = [cell_width(d) for d, _ in items]
     is_space = [text[a:b] == " " for a, b in toks]
     rows: list[list[int]] = [[]]
@@ -5332,6 +5354,17 @@ def audio_command(template: str, audio: str) -> list[str]:
     return [p.replace("{audio}", audio) for p in parts]
 
 
+def dictation_language(settings: dict) -> str:
+    """The language Whisper is told to hear: the setting, else AGENT_BOARD_WHISPER_LANGUAGE, else English; "auto" detects it."""
+    return settings.get("dictate_language") or os.environ.get("AGENT_BOARD_WHISPER_LANGUAGE") or DEFAULT_DICTATE_LANGUAGE
+
+
+def dictation_env(settings: dict) -> dict:
+    """The environment the speech-to-text commands run in: the language setting reaches dictate.py through it."""
+    lang = dictation_language(settings)
+    return dict(os.environ, AGENT_BOARD_WHISPER_LANGUAGE="" if lang == "auto" else lang)
+
+
 def dictation_missing(settings: dict, which=shutil.which, has_module=lambda name: importlib.util.find_spec(name) is not None) -> list[str]:
     """What dictation needs and cannot find, each with how to get it; empty when it can run."""
     missing = []
@@ -5383,11 +5416,60 @@ def end_recording(board: Board) -> str:
     return (err or b"").decode("utf-8", "replace").strip()
 
 
+def start_live(board: Board, popen=subprocess.Popen) -> None:
+    """Runs dictate.py's live mode on the recording, so the words show at the caret while you speak (default Dictation command only).
+
+    It prints `partial <text so far>` lines while the file grows and `final <text>` once its stdin closes."""
+    if board.dictation != "recording" or board.meta.settings.get("dictate_command"):
+        return  # a command of your own only turns the finished file into text
+    try:
+        proc = popen(LIVE_DICTATE_COMMAND + [board.dictate["audio"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                     text=True, bufsize=1, start_new_session=True, env=dictation_env(board.meta.settings))
+    except OSError:
+        return  # no live text; stopping still transcribes the file
+    live = {"proc": proc, "partial": "", "final": None}
+
+    def read() -> None:
+        for line in proc.stdout:
+            kind, _, text = line.rstrip("\n").partition(" ")
+            if kind == "partial":
+                live["partial"] = text
+                if board.dictate.get("live") is live:  # only while this recording is open
+                    board.live = text
+            elif kind == "final":
+                live["final"] = text
+
+    live["reader"] = threading.Thread(target=read, daemon=True)
+    board.dictate["live"] = live  # before the reader starts, or its first lines are not this recording's yet
+    live["reader"].start()
+
+
+def finish_live(live: dict, timeout: float = 120) -> Optional[str]:
+    """Closes the live process's stdin and waits for its final text; None when it gave none (it failed), so the file is transcribed instead."""
+    proc = live["proc"]
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+    live["reader"].join(timeout)
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    if live["final"] is None:
+        return None
+    return live["final"] or live["partial"]  # the last pass heard words the final one lost: keep them rather than say nothing was heard
+
+
+def stop_live(live: Optional[dict]) -> None:
+    if live and live["proc"].poll() is None:
+        live["proc"].kill()
+
+
 def run_transcription(board: Board, audio: str, run=subprocess.run) -> None:
     """Hands the recording to the Dictation command (blocking: this is the slow part); the text arrives on the next tick."""
     try:
         r = run(audio_command(board.meta.settings.get("dictate_command") or DEFAULT_DICTATE_COMMAND, audio),
-                capture_output=True, text=True, timeout=300)
+                capture_output=True, text=True, timeout=300, env=dictation_env(board.meta.settings))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         board.msg = f"✗ could not turn your speech into text: {exc}"
         return
@@ -5402,11 +5484,13 @@ def run_transcription(board: Board, audio: str, run=subprocess.run) -> None:
 
 def stop_dictation(board: Board, run=subprocess.run) -> Optional[threading.Thread]:
     """Closes the microphone and transcribes the recording in the background, so the board keeps drawing."""
-    folder, audio = board.dictate["folder"], board.dictate["audio"]
-    err = end_recording(board)
+    folder, audio, live = board.dictate["folder"], board.dictate["audio"], board.dictate.get("live")
+    err = end_recording(board)  # first, so the live process's final pass reads the finished file
     board.dictate = {}
     if not Path(audio).is_file() or Path(audio).stat().st_size < 1000:  # a bare header: nothing was recorded
+        stop_live(live)
         shutil.rmtree(folder, ignore_errors=True)
+        board.live = ""
         board.dictation = None
         board.msg = "✗ nothing recorded" + (f": {err.splitlines()[-1]}" if err else " (check Dictation recorder in ctrl+s)")
         return None
@@ -5414,8 +5498,15 @@ def stop_dictation(board: Board, run=subprocess.run) -> Optional[threading.Threa
 
     def work() -> None:
         try:
-            run_transcription(board, audio, run)
+            text = finish_live(live) if live else None
+            if text is None:
+                run_transcription(board, audio, run)
+            elif text:
+                board.dictated = text
+            else:
+                board.msg = "✗ no speech heard"
         finally:
+            board.live = ""
             board.dictation = None
             shutil.rmtree(folder, ignore_errors=True)
 
@@ -5427,7 +5518,9 @@ def stop_dictation(board: Board, run=subprocess.run) -> Optional[threading.Threa
 def abort_dictation(board: Board) -> None:
     """The board is closing with the microphone open: stop the recorder and drop the file."""
     if board.dictation == "recording":
+        stop_live(board.dictate.get("live"))
         end_recording(board)
+        board.live = ""
         shutil.rmtree(board.dictate["folder"], ignore_errors=True)
         board.dictate, board.dictation = {}, None
 
@@ -5457,6 +5550,7 @@ def perform(scr, board: Board, effect: Effect, loader: Loader) -> bool:
         return True
     if effect.kind == "dictate_start":
         start_dictation(board)
+        start_live(board)
         return True
     if effect.kind == "dictate_stop":
         stop_dictation(board)

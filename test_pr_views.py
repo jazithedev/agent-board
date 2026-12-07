@@ -610,7 +610,7 @@ class Settings(unittest.TestCase):
     def test_there_are_no_review_team_fields(self):
         self.assertEqual([n for n, _ in self.b.settings_fields()], ["pr_projects", "refresh", "drafts", "autofix", "age", "team_reviews", "rereview", "review_cmd", "review_cmd_gl",
                                                                        "atl_site", "atl_email", "atl_token", "mention_refresh", "first_load", "reply_folders", "reply_cmd",
-                                                                       "dictate_record", "dictate_cmd", "update_on_start"])
+                                                                       "dictate_record", "dictate_cmd", "dictate_lang", "update_on_start"])
 
 
     def test_settings_persist_across_restarts_and_do_not_disturb_old_files(self):
