@@ -1,3 +1,4 @@
+import io
 import struct
 import tempfile
 import unittest
@@ -300,6 +301,164 @@ class DefaultTranscriber(unittest.TestCase):
         with mock.patch.object(dictate, "transcribe", return_value="hello"), mock.patch("sys.stdout") as out:
             self.assertEqual(dictate.main(["dictate.py", "a.wav"]), 0)
         self.assertIn("hello", "".join(c.args[0] for c in out.write.call_args_list))
+
+
+
+class FakeLive:
+    """Stands in for `dictate.py --live`: prints its lines once its stdin closes, or never when `hang` is set."""
+
+    def __init__(self, args, lines=(), **kwargs):
+        self.args, self.kwargs, self.killed = args, kwargs, False
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO("".join(line + "\n" for line in lines))
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed, self.returncode = True, -9
+
+    def wait(self):
+        self.returncode = 0 if self.returncode is None else self.returncode
+        return self.returncode
+
+
+class LiveText(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(ab, "dictation_missing", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def recording(self, lines=(), **settings):
+        b = board()
+        for k, v in settings.items():
+            b.meta.set_setting(k, v)
+        ab.start_dictation(b, popen=lambda args, **kw: FakeRecorder(args, **kw))
+        made = []
+        ab.start_live(b, popen=lambda args, **kw: made.append(FakeLive(args, lines, **kw)) or made[-1])
+        if made:
+            b.dictate["live"]["reader"].join(5)
+        return b, made
+
+    def test_the_default_command_runs_the_bundled_script_live_on_the_recording(self):
+        b, made = self.recording(["partial fix the", "partial fix the login bug"])
+        self.assertEqual(made[0].args[1:], [str(Path(ab.__file__).with_name("dictate.py")), "--live", b.dictate["audio"]])
+        self.assertEqual(b.live, "fix the login bug")  # the newest pass wins
+        ab.abort_dictation(b)
+        self.assertTrue(made[0].killed)
+        self.assertEqual(b.live, "")
+
+    def test_a_command_of_your_own_has_no_live_text(self):
+        b, made = self.recording(dictate_command="my-stt {audio}")
+        self.assertEqual(made, [])
+        ab.abort_dictation(b)
+
+    def test_stopping_takes_the_final_text_without_running_the_command_again(self):
+        b, made = self.recording(["partial open the", "final open the settings"])
+        ran = []
+        ab.stop_dictation(b, run=lambda *a, **k: ran.append(a)).join(5)
+        self.assertEqual(b.dictated, "open the settings")
+        self.assertEqual(ran, [])
+        self.assertTrue(made[0].stdin.closed)  # that is what asks it for the final pass
+        self.assertEqual((b.live, b.dictation), ("", None))
+
+    def test_an_empty_final_pass_keeps_what_the_live_text_heard(self):
+        b, _ = self.recording(["partial merge it", "final "])
+        ab.stop_dictation(b, run=said("")).join(5)
+        self.assertEqual(b.dictated, "merge it")
+
+    def test_nothing_heard_at_all_is_reported(self):
+        b, _ = self.recording(["final "])
+        ab.stop_dictation(b, run=said("x")).join(5)
+        self.assertEqual((b.dictated, b.msg), ("", "✗ no speech heard"))
+
+    def test_a_live_process_that_dies_falls_back_to_the_command(self):
+        b, _ = self.recording(["partial half"])
+        ab.stop_dictation(b, run=said("the whole text")).join(5)
+        self.assertEqual(b.dictated, "the whole text")
+
+    def test_the_heard_words_are_drawn_dimmed_at_the_caret_which_follows_them(self):
+        b = board()
+        for ch in "fix the":
+            b.handle("char", ch)
+        b.live = "login bug"
+        self.assertEqual(b.live_prompt(), ("fix the login bug", 17, (7, 17)))
+        lines, caret = ab.compose(b, 80, 20)
+        row = next(l for l in lines if "fix the login bug" in ab.plain(l))
+        self.assertIn((" login bug", "faint"), row.segs)
+        self.assertEqual(caret[1], 3 + 17)
+        self.assertIsNone(b.prompt_hit)  # no clicks into words that are still changing
+        self.assertEqual(b.input, "fix the")  # the prompt itself only changes with the final text
+
+    def test_heard_words_in_the_middle_keep_a_space_before_the_rest(self):
+        b = board()
+        b.input = "fix bug"
+        b.cursor = 3
+        b.live = "the login"
+        self.assertEqual(b.live_prompt()[0], "fix the login bug")
+
+
+class Language(unittest.TestCase):
+    def test_english_by_default_then_the_old_variable_then_the_setting(self):
+        b = board()
+        with mock.patch.dict(ab.os.environ, {"AGENT_BOARD_WHISPER_LANGUAGE": ""}):
+            self.assertEqual(b.setting_text("dictate_lang"), "en")
+        with mock.patch.dict(ab.os.environ, {"AGENT_BOARD_WHISPER_LANGUAGE": "pl"}):
+            self.assertEqual(b.setting_text("dictate_lang"), "pl")
+            b._commit_setting("dictate_lang", " DE ")
+            self.assertEqual(b.setting_text("dictate_lang"), "de")
+            self.assertEqual(dict(b.settings_fields())["dictate_lang"], "Dictation language")
+
+    def test_the_command_hears_it_and_auto_leaves_it_to_whisper(self):
+        b = board()
+        seen = []
+        ab.run_transcription(b, "a.wav", run=lambda args, **kw: seen.append(kw["env"]) or SimpleNamespace(returncode=0, stdout="x", stderr=""))
+        b._commit_setting("dictate_lang", "auto")
+        ab.run_transcription(b, "a.wav", run=lambda args, **kw: seen.append(kw["env"]) or SimpleNamespace(returncode=0, stdout="x", stderr=""))
+        self.assertEqual([e["AGENT_BOARD_WHISPER_LANGUAGE"] for e in seen], ["en", ""])
+
+
+def wav_header(rate=16000, channels=1, bits=16):
+    return (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, channels, rate, rate * channels * bits // 8, channels * bits // 8, bits)
+            + b"data" + struct.pack("<I", 0xFFFFFFFF))
+
+
+class LiveMode(unittest.TestCase):
+    def test_usage_error_for_live_without_a_file(self):
+        with mock.patch("sys.stderr"):
+            self.assertEqual(dictate.main(["dictate.py", "--live"]), 2)
+
+    def test_other_formats_are_not_read_while_recording(self):
+        path = Path(tempfile.mkdtemp()) / "a.wav"
+        for data in (b"", b"RIFF", wav_header(rate=44100) + b"\0" * 100, wav_header(channels=2) + b"\0" * 100):
+            path.write_bytes(data)
+            self.assertIsNone(dictate.read_samples(str(path)))
+        self.assertIsNone(dictate.read_samples(str(path.with_name("missing.wav"))))
+
+    def test_reads_the_samples_written_so_far(self):
+        try:
+            import numpy  # noqa: F401  comes with faster-whisper; CI need not have it
+        except ImportError:
+            self.skipTest("numpy is not installed")
+        path = Path(tempfile.mkdtemp()) / "a.wav"
+        path.write_bytes(wav_header() + struct.pack("<3h", 16384, -16384, 0) + b"\1")  # a half-written sample at the end
+        self.assertEqual(list(dictate.read_samples(str(path))), [0.5, -0.5, 0.0])
+
+    def test_prints_partial_text_while_it_grows_and_the_final_text_once_stdin_closes(self):
+        model = SimpleNamespace(transcribe=lambda audio, **kw: ([SimpleNamespace(text=f" heard {'file' if isinstance(audio, str) else len(audio)} ")], None))
+        out, closed = io.StringIO(), ab.threading.Event()
+        stdin = SimpleNamespace(read=lambda: closed.wait(5) and "")  # blocks like a pipe until the board closes it
+        sizes = [None, [0] * 100, [0] * dictate.LIVE_STEP, [0] * (dictate.LIVE_STEP + 10), [0] * (dictate.LIVE_STEP * 2)]  # too little new audio skips a pass
+
+        def samples(path):
+            if len(sizes) == 1:
+                closed.set()  # the recording stops after this pass
+            return sizes.pop(0) if sizes else None
+
+        with mock.patch.object(dictate, "read_samples", side_effect=samples):
+            self.assertEqual(dictate.live("a.wav", stdin=stdin, out=out, model=model, every=0.01), 0)
+        self.assertEqual(out.getvalue().splitlines(), [f"partial heard {dictate.LIVE_STEP}", f"partial heard {dictate.LIVE_STEP * 2}", "final heard file"])
 
 
 if __name__ == "__main__":
