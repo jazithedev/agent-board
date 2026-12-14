@@ -43,7 +43,7 @@ That's the whole thing. Handy variations:
 
 To update both before every start, turn on *Startup › Update on start* in settings (`ctrl+s`): the board runs `claude update`, then `agent-board --update`, and restarts itself when it got a new version. Each step gives up after 2 minutes; a failed update is printed and the board opens anyway.
 
-Press **`?`** inside the board: it lists exactly the shortcuts that work in the view you are looking at.
+Press **`?`** inside the board: it lists exactly the shortcuts that work in the view you are looking at, in sections (moving around, the selected session, the prompt, tabs and settings), side by side in two columns when the window is short.
 
 Re-run the install command any time to update, or `curl -fsSL https://raw.githubusercontent.com/jazithedev/agent-board/HEAD/install.sh | sh -s -- --uninstall` to remove it
 (your tags and settings in `~/.config/agent-board` are kept).

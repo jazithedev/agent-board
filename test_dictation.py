@@ -284,7 +284,7 @@ class Settings(unittest.TestCase):
         self.assertNotIn("dictate_record", b.meta.settings)
 
     def test_every_new_key_is_in_the_help(self):
-        self.assertTrue(any(k == "ctrl+n" for k, _ in ab.HELP_BY_VIEW["sessions"]))
+        self.assertTrue(any(k == "ctrl+n" for k, _ in ab.help_rows("status")))
 
 
 class DefaultTranscriber(unittest.TestCase):

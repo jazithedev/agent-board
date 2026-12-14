@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.42.2"
+__version__ = "0.42.3"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -1270,90 +1270,132 @@ class Effect:
     model: str = ""
 
 
-HELP_COMMON_END = [
+HELP_COMMON = ("Tabs and settings", [
     ("alt+← / alt+→", "the tab to the left / right: Sessions, Review queue, My PRs, Mentions (a click on a tab works too)"),
     ("(numbers)", "after a tab, in order. Sessions: awaiting · working · idle · done. Review queue: to review. My PRs: conflicts + CI failing · changes + threads · ready to merge. Mentions: waiting on you. A zero is not shown. Red broken, yellow waits on you, green good, orange working, gray idle"),
-    ("ctrl+l", "refresh pull requests now (on the Mentions tab: load Jira and Confluence now)"),
-    ("ctrl+s", "settings: PR refresh interval, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation (recorder, command, language), update on start"),
-]
-# What the "?" overlay lists, per view: only keys that do something in the view you are looking at.
-HELP_BY_VIEW: dict[str, list[tuple[str, str]]] = {
+    ("ctrl+l", "refresh pull requests now"),
+    ("ctrl+s", "settings: PR refresh, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation, update on start"),
+])
+HelpSection = tuple[str, list[tuple[str, str]]]
+# What the "?" overlay lists, per view and in sections: only keys that do something in the view you are looking at.
+HELP_BY_VIEW: dict[str, list[HelpSection]] = {
     "sessions": [
-        ("↑ / ↓", "select a session (after typing, from the one you left; esc returns to the prompt)"),
-        ("home / end", "jump to the first / last session"),
-        ("alt+↑ / alt+↓", "jump between groups"),
-        ("alt+1 … alt+6", "open the Nth visible session"),
-        ("enter / → / double-click", "open the selected session (a draft in the prompt is kept)"),
-        ("ctrl+r", "rename the session right in its row, typing replaces the selected old name (kept by the board only)"),
-        ("ctrl+g", "tags: pick, create, rename, delete (ctrl+r / ctrl+x inside)"),
-        ("ctrl+t", "pin the session to the top"),
-        ("ctrl+x", "stop a working session / delete an idle or finished one (asks first: x or ctrl+x again confirms)"),
-        ("type, then enter", "start a new background session; it is selected, so → opens it"),
-        ("@", "type @ for your projects: tab or enter completes @name, and the session starts in that project"),
-        ("/", "slash commands: type / for the list, ↑/↓ choose, tab or enter completes it"),
-        ("← / → / click", "move the caret in the prompt; ctrl+← / ctrl+→ by word, home / end to the ends"),
-        ("delete / ctrl+w", "delete the character after the caret / the word before it (alt+backspace too)"),
-        ("ctrl+v / ctrl+j", "paste from the clipboard / new line; long pastes become [Pasted text] chips"),
-        ("ctrl+n", "dictate: start recording, press again to stop; the words show at the caret while you speak (the recorder, speech-to-text command and language are in ctrl+s; it says what to install when one is missing)"),
-        ("ctrl+x / ctrl+y", "with a prompt typed and no session selected: cut / copy the prompt"),
-        ("ctrl+p", "choose the project a new session starts in: every project you have used Claude Code in is listed; ctrl+t inside pins one"),
-        ("ctrl+e", "choose the model new sessions use (alias or any model id)"),
-        ("ctrl+f", "find a session"),
-        ("ctrl+b", "group the sessions by status or by project (remembered)"),
-        *HELP_COMMON_END,
-        ("ctrl+c", "clear the typed prompt, or close a popup; never quits"),
-        ("esc", "leave the list, then clear the prompt or search, then quit"),
-        ("mouse", "click selects a session, double-click opens it; drag selects text and copies it"),
+        ("Move around", [
+            ("↑ / ↓", "select a session (after typing, from the one you left; esc returns to the prompt)"),
+            ("home / end", "jump to the first / last session"),
+            ("alt+↑ / alt+↓", "jump between groups"),
+            ("alt+1 … alt+6", "open the Nth visible session"),
+            ("ctrl+f", "find a session"),
+            ("ctrl+b", "group the sessions by status or by project (remembered)"),
+        ]),
+        ("The selected session", [
+            ("enter / →", "open it (a draft in the prompt is kept); a double-click works too"),
+            ("ctrl+r", "rename it in its row; typing replaces the old name (kept by the board only)"),
+            ("ctrl+g", "tags: pick, create, rename, delete (ctrl+r / ctrl+x inside)"),
+            ("ctrl+t", "pin it to the top"),
+            ("ctrl+x", "stop it if working, delete it if idle or finished (asks first: x or ctrl+x again confirms)"),
+        ]),
+        ("Start a new session", [
+            ("type, then enter", "start a background session; it is selected, so → opens it"),
+            ("@", "your projects: tab or enter completes @name, and the session starts in that project"),
+            ("/", "slash commands: ↑ / ↓ choose, tab or enter completes it"),
+            ("ctrl+p", "choose the project it starts in (ctrl+t inside pins one)"),
+            ("ctrl+e", "choose the model (alias or any model id)"),
+            ("ctrl+n", "dictate: press to record, again to stop; the words show at the caret as you speak (set up in ctrl+s)"),
+        ]),
+        ("Edit the prompt", [
+            ("← / → / click", "move the caret; ctrl+← / ctrl+→ by word, home / end to the ends"),
+            ("delete / ctrl+w", "delete the character after the caret / the word before it (alt+backspace too)"),
+            ("ctrl+v / ctrl+j", "paste / new line; long pastes become [Pasted text] chips"),
+            ("ctrl+x / ctrl+y", "cut / copy the prompt (when no session is selected)"),
+            ("ctrl+c", "clear the prompt, or close a popup; never quits"),
+        ]),
+        HELP_COMMON,
+        ("Other", [
+            ("esc", "leave the list, then clear the prompt or search, then quit"),
+            ("mouse", "click selects a session, double-click opens it; drag selects text and copies it"),
+        ]),
     ],
     "review": [
-        ("↑ / ↓", "move between pull requests"),
-        ("alt+↑ / alt+↓", "jump between groups (projects or tickets)"),
-        ("space", "mark / unmark the pull request, then move on"),
-        ("ctrl+a", "mark or unmark every pull request in the view"),
-        ("r", "review the marked PRs (or the current one): one session per project"),
-        ("a", "approve the pull request on GitHub / GitLab (asks first: a or enter); approved, it leaves the queue"),
-        ("enter / click", "jump to a session already on that PR (⟳), else open it in the browser"),
-        ("o", "open the pull request in the browser"),
-        ("ctrl+f", "filter pull requests"),
-        ("ctrl+b", "group by project or by the ticket before the colon in the title, e.g. BI-1234: … (remembered)"),
-        *HELP_COMMON_END,
-        ("esc", "clear the marks or the filter, then back to the session list"),
-        ("mouse", "click opens a pull request; drag selects text and copies it"),
+        ("Move around", [
+            ("↑ / ↓", "move between pull requests"),
+            ("alt+↑ / alt+↓", "jump between groups (projects or tickets)"),
+            ("ctrl+f", "filter pull requests"),
+            ("ctrl+b", "group by project or by the ticket before the colon in the title, e.g. BI-1234: … (remembered)"),
+        ]),
+        ("Mark and review", [
+            ("space", "mark / unmark the pull request, then move on"),
+            ("ctrl+a", "mark or unmark every pull request in the view"),
+            ("r", "review the marked PRs (or the current one): one session per project"),
+            ("a", "approve the pull request on GitHub / GitLab (asks first: a or enter); approved, it leaves the queue"),
+        ]),
+        ("Open", [
+            ("enter / click", "jump to a session already on that PR (⟳), else open it in the browser"),
+            ("o", "open the pull request in the browser"),
+        ]),
+        HELP_COMMON,
+        ("Other", [
+            ("esc", "clear the marks or the filter, then back to the session list"),
+            ("mouse", "click opens a pull request; drag selects text and copies it"),
+        ]),
     ],
     "mine": [
-        ("↑ / ↓", "move between your pull requests"),
-        ("alt+↑ / alt+↓", "jump between groups"),
-        ("enter / click", "jump to a session on that PR or its ticket (⟳), else open it in the browser"),
-        ("o", "open the pull request in the browser"),
-        ("f", "fix conflicts: a background session merges the base into the branch, resolves them and pushes"),
-        ("auto", "a PR with conflicts (not a draft) gets that session by itself on refresh, once per head commit; it is closed once its push clears them (Auto fix conflicts in ctrl+s)"),
-        ("m", "merge, choosing squash, merge commit or rebase; a PR behind its base is updated first and merged once its checks pass"),
-        ("ctrl+g", "tag the pull request: Ready for QA or any tag of yours, picked or typed new"),
-        ("ctrl+f", "filter pull requests"),
-        *HELP_COMMON_END,
-        ("esc", "clear the filter, then back to the session list"),
-        ("mouse", "click opens a pull request; drag selects text and copies it"),
+        ("Move around", [
+            ("↑ / ↓", "move between your pull requests"),
+            ("alt+↑ / alt+↓", "jump between groups"),
+            ("ctrl+f", "filter pull requests"),
+        ]),
+        ("Open", [
+            ("enter / click", "jump to a session on that PR or its ticket (⟳), else open it in the browser"),
+            ("o", "open the pull request in the browser"),
+        ]),
+        ("Act on a pull request", [
+            ("f", "fix conflicts: a background session merges the base into the branch, resolves them and pushes"),
+            ("auto", "a PR with conflicts (not a draft) gets that session by itself on refresh, once per head commit (Auto fix conflicts in ctrl+s)"),
+            ("m", "merge: squash, merge commit or rebase; a PR behind its base is updated first and merged once its checks pass"),
+            ("ctrl+g", "tag it: Ready for QA or any tag of yours, picked or typed new"),
+        ]),
+        HELP_COMMON,
+        ("Other", [
+            ("esc", "clear the filter, then back to the session list"),
+            ("mouse", "click opens a pull request; drag selects text and copies it"),
+        ]),
     ],
     "mentions": [
-        ("listed", "Jira / Confluence threads that asked you after your last word: @mentions, replies to your comments, records you approve"),
-        ("↑ / ↓", "move between threads"),
-        ("alt+↑ / alt+↓", "jump between groups"),
-        ("enter / click", "show the last comments under the row; enter again hides them"),
-        ("o", "open the thread in the browser"),
-        ("r", "a background session drafts your reply (it never posts); it starts in the folder set for the Jira project in ctrl+s"),
-        ("→", "open the reply session already on that thread (⟳)"),
-        ("d", "done: hide the thread until someone asks you there again"),
-        ("z", "snooze the thread for a day, or until someone asks you there again"),
-        ("ctrl+f", "filter threads"),
-        ("ctrl+l", "load what changed in Jira and Confluence now (otherwise every 15 minutes, set in ctrl+s)"),
-        ("ctrl+s", "settings: Atlassian site, e-mail and API token, how often to load, first load window, reply folders and prompt"),
-        ("esc", "clear the filter, then back to the session list"),
+        ("Move around", [
+            ("listed", "Jira / Confluence threads that asked you after your last word: @mentions, replies to your comments, records you approve"),
+            ("↑ / ↓", "move between threads"),
+            ("alt+↑ / alt+↓", "jump between groups"),
+            ("ctrl+f", "filter threads"),
+        ]),
+        ("Open", [
+            ("enter / click", "show the last comments under the row; enter again hides them"),
+            ("o", "open the thread in the browser"),
+            ("→", "open the reply session already on that thread (⟳)"),
+        ]),
+        ("Reply and sort", [
+            ("r", "a background session drafts your reply (it never posts); it starts in the folder set for the Jira project in ctrl+s"),
+            ("d", "done: hide the thread until someone asks you there again"),
+            ("z", "snooze the thread for a day, or until someone asks you there again"),
+        ]),
+        ("Tabs and settings", [
+            ("alt+← / alt+→", "the tab to the left / right (a click on a tab works too)"),
+            ("ctrl+l", "load what changed in Jira and Confluence now (otherwise every 15 minutes, set in ctrl+s)"),
+            ("ctrl+s", "settings: Atlassian site, e-mail and API token, how often to load, first load window, reply folders and prompt"),
+        ]),
+        ("Other", [
+            ("esc", "clear the filter, then back to the session list"),
+        ]),
     ],
 }
 
 
-def help_rows(mode: str) -> list[tuple[str, str]]:
+def help_sections(mode: str) -> list[HelpSection]:
     return HELP_BY_VIEW["sessions" if mode in ("status", "project") else mode]
+
+
+def help_rows(mode: str) -> list[tuple[str, str]]:
+    return [row for _, rows in help_sections(mode) for row in rows]
 
 
 def model_label(value: str) -> str:
@@ -4031,11 +4073,61 @@ def _paste(lines: list[Line], box: list[Line], width: int) -> None:
             lines[y] = Line([(" " * left, "normal")] + bl.segs)
 
 
+HELP_MAX_WIDTH = 104  # a column of shortcuts wider than this is hard to read: long notes wrap instead
+HELP_COLUMN_MIN = 56  # two columns only when each still gets this many cells
+
+
+def _help_column(sections: list[HelpSection], width: int, gaps: bool) -> list[list[Seg]]:
+    """One column of the ? overlay: a heading per section, the keys lined up, long notes wrapped under their text."""
+    import textwrap
+    keyw = min(18, max(cell_width(k) for _, rows in sections for k, _ in rows))
+    room = max(12, width - keyw - 3)
+    out: list[list[Seg]] = []
+    for i, (title, rows) in enumerate(sections):
+        if i and gaps:
+            out.append([("", "normal")])
+        out.append([(f" {title}", "head")])
+        for k, v in rows:
+            key = fit(k, keyw)
+            parts = textwrap.wrap(v, room, break_on_hyphens=False) or [""]
+            out.append([(" " + key + " " * (keyw - cell_width(key) + 2), "key"), (parts[0], "dim")])
+            out += [[(" " * (keyw + 3), "normal"), (part, "dim")] for part in parts[1:]]
+    return out
+
+
+def _help_split(sections: list[HelpSection]) -> int:
+    """Where to cut the sections into two columns so the taller one is as short as it can be."""
+    sizes = [1 + len(rows) for _, rows in sections]
+    return min(range(1, len(sections)), key=lambda i: max(sum(sizes[:i]), sum(sizes[i:])), default=1)
+
+
 def _overlay_help(board: Board, lines: list[Line], width: int) -> None:
-    room = max(12, width - 4 - 22)
-    rows = [[(f" {k:<18}", "key"), (fit(v, room), "dim")] for k, v in help_rows(board.mode)]
-    rows += [[("", "normal")], [(" alt+← / alt+→ switch tabs; every view has its own shortcuts", "faint")]]
-    _paste(lines, _box(rows, width, len(lines) - HEADER_ROWS, f"shortcuts · {VIEW_LABEL[board.mode]}"), width)
+    sections = help_sections(board.mode)
+    height = len(lines) - HEADER_ROWS - 2  # inside the box
+    inner = min(width - 6, HELP_MAX_WIDTH)
+    footer: list[list[Seg]] = [[("", "normal")], [(" every tab has its own shortcuts · any key closes this", "faint")]]
+    rows: list[list[Seg]] = []
+    for two in (False, True):  # one column if it fits the window; else two side by side, when the window is wide enough
+        cw = min((width - 9) // 2, HELP_MAX_WIDTH * 3 // 4)  # each of two columns: half the window, minus borders and the gap
+        if two and (cw < HELP_COLUMN_MIN or len(sections) < 2):
+            continue
+        for gaps in (True, False):  # a blank line between sections, unless that is what makes it too tall
+            if two:
+                cut = _help_split(sections)
+                left, right = _help_column(sections[:cut], cw, gaps), _help_column(sections[cut:], cw, gaps)
+                rows = [(left[i] if i < len(left) else []) + [(" " * (cw - seg_width(left[i] if i < len(left) else []) + 3), "normal")]
+                        + (right[i] if i < len(right) else []) for i in range(max(len(left), len(right)))]
+            else:
+                rows = _help_column(sections, inner, gaps)
+            if len(rows) + len(footer) <= height:
+                break
+        else:
+            continue
+        break
+    if len(rows) + len(footer) > height:  # still too tall: say so, instead of cutting it off without a word
+        rows = rows[: max(0, height - 1)] + [[(" … make the window taller to see every shortcut", "faint")]]
+        footer = []
+    _paste(lines, _box(rows + footer, width, len(lines) - HEADER_ROWS, f"shortcuts · {VIEW_LABEL[board.mode]}"), width)
 
 
 def _overlay_picker(board: Board, lines: list[Line], width: int) -> None:

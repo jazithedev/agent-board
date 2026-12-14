@@ -1258,7 +1258,7 @@ class ContextualHelp(unittest.TestCase):
 
     def test_session_views_list_session_and_prompt_shortcuts_only(self):
         text = self.text("status")
-        for needle in ("rename the session", "pin the session", "start a new background session", "choose the model"):
+        for needle in ("rename it in its row", "pin it to the top", "start a background session", "choose the model"):
             self.assertIn(needle, text)
         for foreign in ("mark / unmark", "review the marked", "pull request in the browser"):
             self.assertNotIn(foreign, text)
@@ -1267,7 +1267,7 @@ class ContextualHelp(unittest.TestCase):
         text = self.text("review")
         for needle in ("mark / unmark", "review the marked", "ctrl+a", "open the pull request in the browser"):
             self.assertIn(needle, text)
-        for foreign in ("rename the session", "pin the session", "choose the model", "new background session", "clipboard"):
+        for foreign in ("rename it in its row", "pin it to the top", "choose the model", "start a background session", "paste"):
             self.assertNotIn(foreign, text)
 
     def test_my_pull_requests_has_no_marking_reviewing_or_session_actions(self):
@@ -1300,6 +1300,33 @@ class ContextualHelp(unittest.TestCase):
                 for line in lines:
                     self.assertLessEqual(ab.seg_width(line.segs), width, f"{mode}/{width}: {ab.plain(line)}")
             self.assertIn(f"shortcuts · {label}", "\n".join(ab.plain(l) for l in ab.compose(b, 100, 30)[0]))
+
+    def help_text(self, mode, width, height):
+        b = board("review", review=[review(5)])
+        b.mode, b.help = mode, True
+        return [ab.plain(l) for l in ab.compose(b, width, height)[0]]
+
+    def test_every_view_groups_its_shortcuts_under_section_headings(self):
+        for mode in ("status", "review", "mine", "mentions"):
+            sections = ab.help_sections(mode)
+            self.assertGreaterEqual(len(sections), 3, mode)
+            self.assertTrue(all(title and rows for title, rows in sections), mode)
+            text = "\n".join(self.help_text(mode, 120, 60))
+            for title, _ in sections:
+                self.assertIn(f"│ {title}", text, f"{mode} lacks the heading {title}")
+
+    def test_a_long_note_wraps_instead_of_being_cut(self):
+        text = " ".join(" ".join(self.help_text("status", 100, 70)).split())
+        self.assertIn("orange working, gray idle", text)
+        self.assertNotIn("…  │", text)
+
+    def test_a_short_wide_window_shows_two_columns(self):
+        lines = self.help_text("status", 180, 40)
+        self.assertTrue(any("Move around" in l and "Edit the prompt" in l for l in lines))
+        self.assertFalse(any("make the window taller" in l for l in lines))
+
+    def test_a_window_too_small_for_every_shortcut_says_so(self):
+        self.assertTrue(any("make the window taller" in l for l in self.help_text("status", 80, 24)))
 
     def test_what_the_review_list_promises_actually_happens_there(self):
         b = board("review", review=[review(5), review(6)])
