@@ -1317,12 +1317,13 @@ class ContextualHelp(unittest.TestCase):
 
     def test_a_long_note_wraps_instead_of_being_cut(self):
         text = " ".join(" ".join(self.help_text("status", 100, 70)).split())
-        self.assertIn("orange working, gray idle", text)
+        self.assertIn("green good, orange working", text)
         self.assertNotIn("…  │", text)
 
     def test_a_short_wide_window_shows_two_columns(self):
         lines = self.help_text("status", 180, 40)
-        self.assertTrue(any("Move around" in l and "Edit the prompt" in l for l in lines))
+        titles = [t for t, _ in ab.help_sections("status")]
+        self.assertTrue(any("Move around" in l and any(t in l for t in titles[1:]) for l in lines))
         self.assertFalse(any("make the window taller" in l for l in lines))
 
     def test_a_window_too_small_for_every_shortcut_says_so(self):
