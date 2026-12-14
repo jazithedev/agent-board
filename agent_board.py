@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.42.1"
+__version__ = "0.42.2"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -3091,18 +3091,7 @@ def row_lines(board: Board, s: Session, width: int, selected: bool) -> list[Line
     gap = max(1, width - seg_width(left) - seg_width(right))
     first = Line(left + [(" " * gap, "normal")] + right, selected, caret_x)
 
-    branch = [(f"⎇ {s.branch}", "faint")] if s.branch else []
-    indent = [("▌" if selected else " ", "accent"), ("    ", "normal")]
-    avail = width - seg_width(indent) - (cell_width(branch[0][0]) + 2 if branch else 0) - 1
-    text = s.detail or "—"
-    if s.group == "working" and s.waiting_on:
-        tasks = s.waiting_on
-        text = (f"waiting on {tasks[0]}" if len(tasks) == 1 else f"waiting on {len(tasks)} background tasks: {', '.join(tasks)}") + (f" · {s.detail}" if s.detail else "")
-    detail = fit(f"{busy} this can take a few seconds" if busy else text, max(10, avail))
-    second_left = indent + [(detail, "dim")]
-    gap = max(1, width - seg_width(second_left) - (cell_width(branch[0][0]) if branch else 0) - 1)
-    second = Line(second_left + ([(" " * gap, "normal")] + branch if branch else []), selected)
-    return [first, second]
+    return [first]  # one line a session: the detail line below it made the list twice as tall
 
 
 def group_header(title: str, subtitle: str, count: int, width: int) -> Line:

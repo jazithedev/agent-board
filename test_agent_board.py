@@ -642,12 +642,9 @@ class IdleSessions(unittest.TestCase):
 
     def test_the_row_says_what_it_is_waiting_on_instead_of_spinning(self):
         b = board([make(1, "working", "sentry issue investigation", detail="waiting on CI for fc42f86", waiting_on=["gh pr checks 28957 --watch"])])
-        first, second = ab.row_lines(b, b.sessions[0], 110, False)
+        (first,) = ab.row_lines(b, b.sessions[0], 110, False)
         self.assertIn(ab.WAITING_MARK, ab.plain(first))
         self.assertNotIn(ab.SPINNER[b.tick % len(ab.SPINNER)], ab.plain(first))
-        self.assertIn("waiting on gh pr checks 28957 --watch · waiting on CI for fc42f86", ab.plain(second))
-        two = board([make(1, "working", "x", waiting_on=["sleep 100", "npm test"])])
-        self.assertIn("waiting on 2 background tasks: sleep 100, npm test", ab.plain(ab.row_lines(two, two.sessions[0], 110, False)[1]))
 
     def test_finished_and_awaiting_sessions_are_unaffected(self):
         self.assertEqual(self.build({"state": "done"}, {"state": "done"}).group, "done")
@@ -1033,10 +1030,12 @@ class ClickToOpen(unittest.TestCase):
         self.assertEqual(self.b.sel, "id2")
         self.assertEqual(self.b.queued_effect, ab.Effect("attach", session_id="id2"))
 
-    def test_the_detail_line_of_a_session_opens_it_too(self):
-        self.click(self.rows["id1"])
-        self.click(self.rows["id1"] + 1)
-        self.assertEqual(self.b.queued_effect, ab.Effect("attach", session_id="id1"))
+    def test_a_session_is_one_line_without_its_detail_or_branch(self):
+        b = board([make(1, "working", "alpha", detail="Running the test suite", branch="worktree-alpha")])
+        (row,) = ab.row_lines(b, b.sessions[0], 110, False)
+        self.assertIn("alpha", ab.plain(row))
+        self.assertNotIn("Running the test suite", ab.plain(row))
+        self.assertNotIn("worktree-alpha", ab.plain(row))
 
     def test_two_slow_clicks_do_not_open_a_session(self):
         clock = [ab.time.time()]
@@ -1258,8 +1257,7 @@ class Branding(unittest.TestCase):
         lines = [ab.plain(l) for l in ab.compose(b, 110, 24)[0]]
         first_row = {sid: min(y for y, owner in b.hit.items() if owner == sid) for sid in ("id1", "id2")}
         for sid, name in (("id1", "alpha"), ("id2", "beta")):
-            self.assertIn(name, lines[first_row[sid]])  # the name row; the detail row below belongs to it too
-        self.assertEqual(b.hit[first_row["id1"] + 1], "id1")
+            self.assertIn(name, lines[first_row[sid]])
 
     def test_overlays_stay_clear_of_the_header_rows(self):
         b = board([make(1)])
