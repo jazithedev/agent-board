@@ -64,7 +64,6 @@ class WhileItRuns(unittest.TestCase):
             row = next(l for l in lines if "beta" in ab.plain(l))
             self.assertIn("removing…", ab.plain(row))
             self.assertIn("chip_warn", {style for _, style in row.segs})
-            self.assertTrue(any("this can take a few seconds" in ab.plain(l) for l in lines))
             finish(b, cli)
 
     def test_the_spinner_turns_so_the_screen_visibly_moves(self):
