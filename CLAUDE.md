@@ -57,6 +57,6 @@ Review, fix-conflicts and merge sessions are `claude --bg` runs (`bg_command` + 
 From the PR template, and how the history is kept:
 
 - Bump `__version__` in `agent_board.py`: minor for a feature, patch for a fix. The package version is read from it.
-- Update `README.md` and the `?` help (`HELP_BY_VIEW` / `HELP_COMMON_END` in `agent_board.py`) for new keys or behaviour. `_hint_segs` holds the footer and confirm-line texts.
+- Update `README.md` and the `?` help (`HELP_BY_VIEW`, in sections, and `HELP_COMMON` in `agent_board.py`) for new keys or behaviour. `_hint_segs` holds the footer and confirm-line texts.
 - Commit subjects are Conventional Commits with the new version at the end, e.g. `feat(prs): merge a pull request with m in My PRs (0.18.0)`. Typical scopes: `sessions`, `prs`, `review`, `prompt`, `ci`.
 - Keep comments in the existing style: short, explaining *why*, often inline after the code.
