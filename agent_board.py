@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.42.3"
+__version__ = "0.43.0"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -177,6 +177,7 @@ AWAITING = {"waiting", "awaiting", "needs_input", "needs-input", "blocked", "inp
 FAILED = {"failed", "error", "crashed"}
 GROUP_ORDER = ["awaiting", "working", "idle", "done"]
 GROUP_TITLE = {"awaiting": "Awaiting input", "working": "Working", "idle": "Idle", "done": "Completed"}
+LATER_TITLE = "Later"
 
 
 @dataclass
@@ -1272,7 +1273,7 @@ class Effect:
 
 HELP_COMMON = ("Tabs and settings", [
     ("alt+← / alt+→", "the tab to the left / right: Sessions, Review queue, My PRs, Mentions (a click on a tab works too)"),
-    ("(numbers)", "after a tab, in order. Sessions: awaiting · working · idle · done. Review queue: to review. My PRs: conflicts + CI failing · changes + threads · ready to merge. Mentions: waiting on you. A zero is not shown. Red broken, yellow waits on you, green good, orange working, gray idle"),
+    ("(numbers)", "after a tab, in order. Sessions: awaiting · working · idle · done (not counting Later). Review queue: to review. My PRs: conflicts + CI failing · changes + threads · ready to merge. Mentions: waiting on you. A zero is not shown. Red broken, yellow waits on you, green good, orange working, gray idle"),
     ("ctrl+l", "refresh pull requests now"),
     ("ctrl+s", "settings: PR refresh, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation, update on start"),
 ])
@@ -1292,7 +1293,8 @@ HELP_BY_VIEW: dict[str, list[HelpSection]] = {
             ("enter / →", "open it (a draft in the prompt is kept); a double-click works too"),
             ("ctrl+r", "rename it in its row; typing replaces the old name (kept by the board only)"),
             ("ctrl+g", "tags: pick, create, rename, delete (ctrl+r / ctrl+x inside)"),
-            ("ctrl+t", "pin it to the top"),
+            ("ctrl+t", "pin it to the top (out of Later)"),
+            ("ctrl+d", "move it to Later at the bottom, or back"),
             ("ctrl+x", "stop it if working, delete it if idle or finished (asks first: x or ctrl+x again confirms)"),
         ]),
         ("Start a new session", [
@@ -1650,6 +1652,10 @@ class Board:
     def pinned(self, s: Session) -> bool:
         return bool(self.meta.get(s.id).get("pinned"))
 
+    def later(self, s: Session) -> bool:
+        """Parked for later (ctrl+d): listed in the Later section at the bottom, dimmed, and left out of the tab's counts."""
+        return bool(self.meta.get(s.id).get("later"))
+
     def projects(self) -> list[tuple[str, str]]:
         seen: dict[str, str] = {}
         launch = project_of("", self.launch_cwd)
@@ -1856,7 +1862,13 @@ class Board:
         return all(part in hay for part in q.split())
 
     def groups(self) -> list[tuple[str, str, list[Session]]]:
-        visible = [s for s in self.sessions if self.matches(s)]
+        matching = [s for s in self.sessions if self.matches(s)]
+        visible = [s for s in matching if not self.later(s)]
+        parked = sorted((s for s in matching if self.later(s)), key=lambda s: (GROUP_ORDER.index(s.group), -s.updated_at))
+        tail = [(LATER_TITLE, "parked · ctrl+d brings one back", parked)] if parked else []  # the same place in either grouping
+        return self._now_groups(visible) + tail
+
+    def _now_groups(self, visible: list[Session]) -> list[tuple[str, str, list[Session]]]:
 
         def order(s: Session):
             return (not self.pinned(s), -s.updated_at)
@@ -1884,7 +1896,8 @@ class Board:
     def counts(self) -> dict[str, int]:
         c = {k: 0 for k in GROUP_ORDER}
         for s in self.sessions:
-            c[s.group] += 1
+            if not self.later(s):  # the numbers are about the work in front of you
+                c[s.group] += 1
         return c
 
     # ── slash commands ──
@@ -3047,14 +3060,18 @@ class Board:
             if key == "ctrl+x":
                 self.reset_prompt()
             return Effect("copy", text=text, cut=key == "ctrl+x")
-        elif key in ("ctrl+r", "ctrl+g", "ctrl+t", "ctrl+x") and not s:
+        elif key in ("ctrl+r", "ctrl+g", "ctrl+t", "ctrl+x", "ctrl+d") and not s:
             self.msg = "select a session first (↓)"
         elif key == "ctrl+r" and s:
             self.edit = {"kind": "rename", "text": self.name_of(s), "sid": s.id, "cursor": len(self.name_of(s)), "all": True}
         elif key == "ctrl+g" and s:
             self.tagpicker = {"sid": s.id, "text": "", "idx": 0, "rename": None, "delete": None}
         elif key == "ctrl+t" and s:
-            self.meta.update(s.id, pinned=not self.pinned(s))
+            self.meta.update(s.id, pinned=not self.pinned(s), later=False)  # pinned means now: a pin brings it back from Later
+        elif key == "ctrl+d" and s:
+            later = not self.later(s)
+            self.meta.update(s.id, later=later, pinned=False if later else self.pinned(s))
+            self.msg = f"“{self.name_of(s)}” " + ("moved to Later · ctrl+d brings it back" if later else "is back with the current work")
         elif key == "ctrl+x" and s:
             self.confirm = {"kind": "stop" if s.group == "working" else "remove", "sid": s.id}  # idle and finished ones are deleted
         elif key == "ctrl+l":
@@ -3100,14 +3117,15 @@ def row_lines(board: Board, s: Session, width: int, selected: bool) -> list[Line
     if s.group == "working" and s.waiting_on:  # its turn is over; only a background task keeps it going, so nothing spins
         icon_style, icon = "work", WAITING_MARK
     busy = board.busy.get(s.id)
+    later = board.later(s)  # parked: everything but the status icon is dimmed, so the eye skips it
     if busy:  # being stopped or deleted right now: a spinner and a label, so it is clear that something is happening
         icon_style, icon = "wait", SPINNER[board.tick % len(SPINNER)]
     pin = [("★ ", "accent")] if board.pinned(s) else []
     age = fmt_age(now - (s.started_at if s.group == "working" else s.updated_at)) if (s.started_at or s.updated_at) else ""
-    project_chip: list[Seg] = [("● ", project_style(s.project)), (s.project, "dim")]
-    right: list[Seg] = project_chip + [("  ", "normal"), (f"{age:>4}", "dim")]
+    project_chip: list[Seg] = [("● ", "faint" if later else project_style(s.project)), (s.project, "faint" if later else "dim")]
+    right: list[Seg] = project_chip + [("  ", "normal"), (f"{age:>4}", "faint" if later else "dim")]
     prefix: list[Seg] = [("▌" if selected else " ", "accent"), (" ", "normal"), (icon, icon_style), ("  ", "normal")] + pin
-    chips: list[list[Seg]] = [[(f" {t.label} ", tag_style(t))] for t in board.tags_of(s)]
+    chips: list[list[Seg]] = [[(f" {t.label} ", "faint" if later else tag_style(t))] for t in board.tags_of(s)]
     if busy:
         chips = [[(f" {busy} ", "chip_warn")]]
     name = board.name_of(s)
@@ -3127,7 +3145,7 @@ def row_lines(board: Board, s: Session, width: int, selected: bool) -> list[Line
             chips.pop()
         if total(name, chips) > width:
             name = fit(name, max(8, width - seg_width(prefix) - 2 - seg_width(right)))
-        left = prefix + [(name, "dim" if busy else "name_sel" if selected else "name")]
+        left = prefix + [(name, "name_sel" if selected and not busy else "dim" if busy or later else "name")]
         for c in chips:
             left += [(" ", "normal")] + c
     gap = max(1, width - seg_width(left) - seg_width(right))
@@ -4028,7 +4046,7 @@ def _hint_segs(board: Board) -> list[Seg]:
     elif board.sel:
         s = board.selected()
         stop = "stop" if s and s.group == "working" else "delete"
-        hint = ("draft kept · " if board.input else "") + f"enter open · ctrl+r rename · ctrl+g tags · ctrl+t pin · ctrl+x {stop} · ? shortcuts"
+        hint = ("draft kept · " if board.input else "") + f"enter open · ctrl+r rename · ctrl+g tags · ctrl+t pin · ctrl+d later · ctrl+x {stop} · ? shortcuts"
     elif board.slash_query() is not None and board.slash_view()[0]:
         n = len(board.slash_view()[0])
         hint = f"↑/↓ choose · tab or enter completes · esc clears · {n} command{'s' if n != 1 else ''}"
@@ -4095,10 +4113,11 @@ def _help_column(sections: list[HelpSection], width: int, gaps: bool) -> list[li
     return out
 
 
-def _help_split(sections: list[HelpSection]) -> int:
-    """Where to cut the sections into two columns so the taller one is as short as it can be."""
-    sizes = [1 + len(rows) for _, rows in sections]
-    return min(range(1, len(sections)), key=lambda i: max(sum(sizes[:i]), sum(sizes[i:])), default=1)
+def _help_split(sections: list[HelpSection], width: int, gaps: bool) -> int:
+    """Where to cut the sections into two columns so the taller one, wrapped notes included, is as short as it can be."""
+    def tall(i: int) -> int:
+        return max(len(_help_column(sections[:i], width, gaps)), len(_help_column(sections[i:], width, gaps)))
+    return min(range(1, len(sections)), key=tall, default=1)
 
 
 def _overlay_help(board: Board, lines: list[Line], width: int) -> None:
@@ -4113,13 +4132,16 @@ def _overlay_help(board: Board, lines: list[Line], width: int) -> None:
             continue
         for gaps in (True, False):  # a blank line between sections, unless that is what makes it too tall
             if two:
-                cut = _help_split(sections)
+                cut = _help_split(sections, cw, gaps)
                 left, right = _help_column(sections[:cut], cw, gaps), _help_column(sections[cut:], cw, gaps)
                 rows = [(left[i] if i < len(left) else []) + [(" " * (cw - seg_width(left[i] if i < len(left) else []) + 3), "normal")]
                         + (right[i] if i < len(right) else []) for i in range(max(len(left), len(right)))]
             else:
                 rows = _help_column(sections, inner, gaps)
             if len(rows) + len(footer) <= height:
+                break
+            if len(rows) <= height:  # the closing note is the first thing to go: every shortcut matters more
+                footer = []
                 break
         else:
             continue
@@ -4710,7 +4732,7 @@ KEYS = {
     curses.KEY_HOME: "home", curses.KEY_END: "end", curses.KEY_DC: "delete", 23: "ctrl+w",
     curses.KEY_BACKSPACE: "backspace", 127: "backspace", 8: "backspace",
     13: "enter", curses.KEY_ENTER: "enter", 10: "ctrl+j", 22: "ctrl+v", 25: "ctrl+y", 5: "ctrl+e", 9: "tab",
-    14: "ctrl+n", 18: "ctrl+r", 20: "ctrl+t", 24: "ctrl+x", 19: "ctrl+s", 6: "ctrl+f", 16: "ctrl+p", 7: "ctrl+g", 2: "ctrl+b", 21: "ctrl+u", 3: "ctrl+c", 1: "ctrl+a", 12: "ctrl+l", 15: "ctrl+o",
+    14: "ctrl+n", 18: "ctrl+r", 20: "ctrl+t", 24: "ctrl+x", 19: "ctrl+s", 6: "ctrl+f", 16: "ctrl+p", 7: "ctrl+g", 2: "ctrl+b", 4: "ctrl+d", 21: "ctrl+u", 3: "ctrl+c", 1: "ctrl+a", 12: "ctrl+l", 15: "ctrl+o",
 }
 
 
