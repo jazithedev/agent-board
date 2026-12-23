@@ -1,3 +1,7 @@
+![Agent Board showing sessions, usage and limits, with demo data](docs/board.png)
+
+> Made-up demo data (`agent-board --demo`). Your real sessions, projects and pull requests show up the same way.
+
 # Jazi's Agent Board 🦎
 
 [![CI](https://github.com/jazithedev/agent-board/actions/workflows/ci.yml/badge.svg)](https://github.com/jazithedev/agent-board/actions/workflows/ci.yml)
@@ -10,10 +14,6 @@ rate limits**, a **model picker**, and Claude Code-style prompt handling (pasted
 survive while you look at other sessions).
 
 Pure Python standard library: nothing to `pip install`, no accounts, no network calls of its own.
-
-![Agent Board showing sessions, usage and limits, with demo data](docs/board.png)
-
-> Made-up demo data (`agent-board --demo`). Your real sessions, projects and pull requests show up the same way.
 
 ## Install
 
