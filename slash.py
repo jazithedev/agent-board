@@ -241,6 +241,24 @@ def _json(path: Path) -> dict:
         return {}
 
 
+def _plugin_skills(root: Path, plugin: str) -> list[SlashEntry]:
+    """Skills in the plugin's skills/ folder, plus those at the paths its manifest lists (often in category folders)."""
+    found = _skills_in(root / "skills", plugin, plugin)
+    listed = _json(root / ".claude-plugin" / "plugin.json").get("skills") or []
+    for item in [listed] if isinstance(listed, str) else listed if isinstance(listed, list) else []:
+        if not isinstance(item, str):
+            continue
+        folder = (root / item).resolve()
+        if not folder.is_relative_to(root.resolve()):
+            continue  # a plugin may only offer its own files
+        if (folder / "SKILL.md").is_file():  # a path is one skill, or a folder of them
+            entry = read_entry(folder / "SKILL.md", folder.name, plugin, "skill", plugin)
+            found += [entry] if entry else []
+        else:
+            found += _skills_in(folder, plugin, plugin)
+    return found
+
+
 def _disabled_plugins(home: Path, project: str) -> set[str]:
     off: set[str] = set()
     for settings in (home / ".claude" / "settings.json", Path(project) / ".claude" / "settings.json", Path(project) / ".claude" / "settings.local.json"):
@@ -272,12 +290,12 @@ def discover(project: str, home: Optional[Path] = None, builtin: Optional[list[t
         if not usable:
             continue
         root, plugin = Path(usable[-1].get("installPath", "")), plugin_id.split("@")[0]
-        add(_skills_in(root / "skills", plugin, plugin))
+        add(_plugin_skills(root, plugin))
         add(_commands_in(root / "commands", plugin, "skill", plugin))
     for plugin_dir in sorted((claude / "plugins" / "synced").glob("*/*")):
         if plugin_dir.is_dir():
             plugin = re.sub(r"~g\d+$", "", plugin_dir.name)
-            add(_skills_in(plugin_dir / "skills", plugin, plugin))
+            add(_plugin_skills(plugin_dir, plugin))
             add(_commands_in(plugin_dir / "commands", plugin, "skill", plugin))
     for account_dir in sorted((claude / "skills" / "synced").glob("*")):
         if account_dir.is_dir():
