@@ -64,7 +64,6 @@ class WhileItRuns(unittest.TestCase):
             row = next(l for l in lines if "beta" in ab.plain(l))
             self.assertIn("removing…", ab.plain(row))
             self.assertIn("chip_warn", {style for _, style in row.segs})
-            self.assertTrue(any("this can take a few seconds" in ab.plain(l) for l in lines))
             finish(b, cli)
 
     def test_the_spinner_turns_so_the_screen_visibly_moves(self):
@@ -146,8 +145,8 @@ class KeysOnABusyRow(unittest.TestCase):
         self.b.sel = "id2"
         self.b.busy["id2"] = "removing…"
 
-    def test_it_cannot_be_opened_peeked_or_asked_about_again(self):
-        for key in ("enter", "right", "space", "ctrl+x"):
+    def test_it_cannot_be_opened_or_asked_about_again(self):
+        for key in ("enter", "right", "ctrl+x"):
             self.b.msg = ""
             self.assertIsNone(self.b.handle(key), key)
             self.assertIn("is removing…", self.b.msg, key)
@@ -173,6 +172,144 @@ class KeysOnABusyRow(unittest.TestCase):
         for width in (50, 70, 100, 140):
             for line in ab.compose(self.b, width, 20)[0]:
                 self.assertLessEqual(ab.seg_width(line.segs), width, ab.plain(line))
+
+
+class SlowStart(SlowCli):
+    def __call__(self, args, cwd=None, timeout=60):
+        self.calls.append(args)
+        self.started.set()
+        self.release.wait(5)
+        return SimpleNamespace(returncode=0, stdout="backgrounded · cafe1234 (idle)", stderr="")
+
+
+class StartingASession(unittest.TestCase):
+    def effect(self):
+        return ab.Effect("dispatch", prompt="fix the login bug", cwd="/srv/www/p", tags=[])
+
+    def test_the_row_appears_and_is_selected_before_claude_answers(self):
+        b, cli = board(), SlowStart()
+        with patched(cli, []):
+            started = time.time()
+            self.assertTrue(ab.perform(None, b, self.effect(), None))
+            self.assertLess(time.time() - started, 1.0)  # the board is not frozen waiting for `claude --bg`
+            self.assertTrue(cli.started.wait(2))
+            self.assertEqual(b.sel, "starting-1")
+            lines, _ = ab.compose(b, 110, 24)
+            row = next(l for l in lines if "fix the login bug" in ab.plain(l))
+            self.assertIn("starting…", ab.plain(row))
+            finish(b, cli)
+
+    def test_the_real_session_takes_over_the_row_and_the_selection(self):
+        b, cli = board(), SlowStart()
+        real = ab.Session(id="cafe1234", name="fix the login bug", state="working", project="p", project_path="/srv/www/p", started_at=NOW, updated_at=NOW)
+        with patched(cli, [session(1, "alpha", "working"), real]):
+            ab.perform(None, b, self.effect(), None)
+            finish(b, cli)
+        self.assertEqual(b.sel, "cafe1234")
+        self.assertEqual(b.placeholders, [])
+        self.assertEqual(b.busy, {})
+        self.assertNotIn("starting-1", [s.id for s in b.sessions])
+
+    def test_a_refresh_while_starting_keeps_the_row(self):
+        b, cli = board(), SlowStart()
+        with patched(cli, []):
+            ab.perform(None, b, self.effect(), None)
+            b.set_sessions([session(1, "alpha", "working")])
+            self.assertIn("starting-1", [s.id for s in b.sessions])
+            finish(b, cli)
+
+    def test_a_failed_start_removes_the_row_and_says_why(self):
+        b, cli = board(), SlowCli(returncode=1, stderr="no such directory")
+        with patched(cli, [session(1, "alpha", "working")]):
+            ab.perform(None, b, self.effect(), None)
+            finish(b, cli)
+        self.assertEqual(b.placeholders, [])
+        self.assertIsNone(b.sel)
+        self.assertIn("no such directory", b.msg)
+
+    def test_the_starting_row_cannot_be_opened(self):
+        b, cli = board(), SlowStart()
+        with patched(cli, []):
+            ab.perform(None, b, self.effect(), None)
+            self.assertIsNone(b.handle("right"))
+            self.assertIn("starting", b.msg)
+            finish(b, cli)
+
+
+def ranked(*names):
+    """Finished sessions, newest first, so the list reads in the order given."""
+    return [ab.Session(id=f"id{n}", name=n, state="done", project="p", project_path="/srv/www/p", updated_at=NOW - 60 * i, started_at=NOW - 60 * i) for i, n in enumerate(names)]
+
+
+class AfterDeleting(unittest.TestCase):
+    def setUp(self):
+        self.b = ab.Board(ab.Meta(Path(tempfile.mkdtemp()) / "m.json"), "/srv/www/p", now=lambda: NOW)
+        self.all = ranked("a", "b", "c", "d")
+        self.b.set_sessions(list(self.all))
+
+    def delete(self, name, left, release=True):
+        cli = SlowCli()
+        with patched(cli, left):
+            ab.start_session_action(self.b, ab.Effect("remove", session_id=f"id{name}"))
+            if release:
+                finish(self.b, cli)
+
+    def test_the_next_row_is_highlighted_once_the_session_is_gone(self):
+        self.b.sel = "idb"
+        self.delete("b", [s for s in self.all if s.name != "b"])
+        self.assertEqual(self.b.sel, "idc")
+
+    def test_the_last_row_hands_the_highlight_to_the_one_before(self):
+        self.b.sel = "idd"
+        self.delete("d", self.all[:3])
+        self.assertEqual(self.b.sel, "idc")
+
+    def test_the_only_session_leaves_nothing_highlighted(self):
+        self.b.set_sessions(ranked("a"))
+        self.b.sel = "ida"
+        self.delete("a", [])
+        self.assertIsNone(self.b.sel)
+
+    def test_the_highlight_stays_on_the_deleted_row_until_it_vanishes(self):
+        self.b.sel = "idb"
+        self.delete("b", [s for s in self.all if s.name != "b"], release=False)
+        self.assertEqual(self.b.sel, "idb")  # the row shows "removing…" meanwhile
+        finish(self.b, SlowCli())
+
+    def test_moving_elsewhere_while_it_deletes_is_respected(self):
+        self.b.sel = "idb"
+        cli = SlowCli()
+        with patched(cli, [s for s in self.all if s.name != "b"]):
+            ab.start_session_action(self.b, ab.Effect("remove", session_id="idb"))
+            self.b.sel = "idd"
+            finish(self.b, cli)
+        self.assertEqual(self.b.sel, "idd")
+
+    def test_deleting_two_in_a_row_never_lands_on_the_one_going_away(self):
+        self.b.sel = "idb"
+        cli = SlowCli()
+        with patched(cli, [self.all[0], self.all[3]]):
+            ab.start_session_action(self.b, ab.Effect("remove", session_id="idb"))
+            self.b.sel = "idc"
+            ab.start_session_action(self.b, ab.Effect("remove", session_id="idc"))
+            finish(self.b, cli)
+        self.assertEqual(self.b.sel, "idd")
+
+    def test_stopping_keeps_the_highlight_where_it_is(self):
+        self.b.sel = "idb"
+        cli = SlowCli()
+        with patched(cli, list(self.all)):
+            ab.start_session_action(self.b, ab.Effect("stop", session_id="idb"))
+            finish(self.b, cli)
+        self.assertEqual(self.b.sel, "idb")
+
+    def test_a_failed_delete_leaves_the_highlight_on_the_session(self):
+        self.b.sel = "idb"
+        cli = SlowCli(returncode=1, stderr="refused")
+        with patched(cli, list(self.all)):
+            ab.start_session_action(self.b, ab.Effect("remove", session_id="idb"))
+            finish(self.b, cli)
+        self.assertEqual(self.b.sel, "idb")
 
 
 if __name__ == "__main__":

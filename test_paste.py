@@ -33,6 +33,11 @@ class ReadKey(unittest.TestCase):
         self.assertEqual(read("a"), ("char", "a"))
         self.assertEqual(read(" "), ("space", " "))
 
+    def test_letters_whose_code_matches_a_curses_key_are_still_letters(self):
+        # ą is U+0105 = KEY_RIGHT and ć is U+0107 = KEY_BACKSPACE; get_wch gives letters as str, keys as int
+        for letter in "ąćĄĆęłńóśźż":
+            self.assertEqual(read(letter), ("char", letter))
+
     def test_enter_alone_is_enter_and_ctrl_j_is_a_new_line(self):
         self.assertEqual(read("\r"), ("enter", ""))
         self.assertEqual(read("\n"), ("ctrl+j", ""))
@@ -160,9 +165,8 @@ class PasteRouting(unittest.TestCase):
         b.handle("paste", "Customer\nFacing")
         self.assertEqual(b.tagpicker["text"], "Customer Facing")
         b.handle("esc")
-        b.handle("ctrl+o")
-        b.handle("down")
-        b.handle("down")
+        b.handle("ctrl+s")
+        b.settingsui["idx"] = [n for n, _ in b.settings_fields()].index("review_cmd")
         b.handle("enter")
         b.handle("ctrl+u")
         b.handle("paste", "/my-review {urls}")
@@ -181,7 +185,7 @@ class PasteRouting(unittest.TestCase):
         b.mode = "review"
         b.handle("paste", "text")
         self.assertEqual(b.input, "")
-        self.assertIn("status or project view", b.msg)
+        self.assertIn("switch to the Sessions tab", b.msg)
 
 
 class CutAndCopy(unittest.TestCase):
@@ -234,9 +238,8 @@ class DraftAndSessions(unittest.TestCase):
         self.assertEqual(self.b.handle("enter"), ab.Effect("attach", session_id="id1"))
         self.assertEqual(self.b.input, "half-written task")
 
-    def test_right_arrow_and_space_also_act_on_the_selected_session(self):
+    def test_right_arrow_also_opens_the_selected_session(self):
         self.assertEqual(self.b.handle("right"), ab.Effect("attach", session_id="id1"))
-        self.assertEqual(self.b.handle("space"), ab.Effect("peek", session_id="id1"))
         self.assertEqual(self.b.input, "half-written task")
 
     def test_alt_number_opens_a_session_with_a_draft_too(self):
@@ -244,7 +247,7 @@ class DraftAndSessions(unittest.TestCase):
 
     def test_the_draft_survives_the_round_trip_and_can_still_be_sent(self):
         self.b.handle("enter")  # opens the session; the board comes back later
-        self.b.handle("up")  # focus back on the prompt
+        self.b.handle("esc")  # focus back on the prompt
         self.assertIsNone(self.b.sel)
         effect = self.b.handle("enter")
         self.assertEqual((effect.kind, effect.prompt), ("dispatch", "half-written task"))
@@ -277,9 +280,49 @@ class DraftAndSessions(unittest.TestCase):
         self.assertIn("draft kept", text)
         draft = [style for l in lines for t, style in l.segs if "half-written task" in t]
         self.assertEqual(draft, ["dim"])
-        self.b.handle("up")
+        self.b.handle("esc")
         lines, _ = ab.compose(self.b, 120, 24)
         self.assertEqual([style for l in lines for t, style in l.segs if "half-written task" in t], ["bold"])
+
+
+class ArrowsAfterTyping(unittest.TestCase):
+    """Typing on a selected session moves the focus to the prompt; the arrows carry on from that session, not from the top."""
+
+    def setUp(self):
+        self.b = ab.Board(ab.Meta(Path(tempfile.mkdtemp()) / "m.json"), "/srv/www/scum-map", now=lambda: NOW)
+        self.b.set_sessions([ab.Session(id=f"id{i}", name=f"s{i}", state="done", project="scum-map", project_path="/srv/www/scum-map") for i in range(5)])
+        self.ids = [s.id for s in self.b.flat()]
+        self.b.sel = self.ids[2]
+
+    def test_space_then_backspace_and_down_moves_on_from_the_session(self):
+        self.b.handle("space", " ")
+        self.assertIsNone(self.b.sel)
+        self.b.handle("backspace")
+        self.b.handle("down")
+        self.assertEqual(self.b.sel, self.ids[3])
+
+    def test_up_after_typing_moves_back_from_the_session(self):
+        self.b.handle("char", "x")
+        self.b.handle("up")
+        self.assertEqual(self.b.sel, self.ids[1])
+        self.assertEqual(self.b.input, "x")  # the draft is kept
+
+    def test_esc_leaves_the_session_so_down_starts_from_the_top(self):
+        self.b.handle("esc")
+        self.b.handle("down")
+        self.assertEqual(self.b.sel, self.ids[0])
+
+    def test_starting_a_session_forgets_the_one_left(self):
+        self.b.handle("char", "x")
+        self.assertEqual(self.b.handle("enter").kind, "dispatch")
+        self.b.handle("down")
+        self.assertEqual(self.b.sel, self.ids[0])
+
+    def test_a_session_that_is_gone_falls_back_to_the_top(self):
+        self.b.handle("char", "x")
+        self.b.set_sessions([s for s in self.b.sessions if s.id != self.ids[2]])
+        self.b.handle("down")
+        self.assertEqual(self.b.sel, self.b.flat()[0].id)
 
 
 class CtrlC(unittest.TestCase):
@@ -306,7 +349,7 @@ class CtrlC(unittest.TestCase):
         self.assertEqual((b.input, b.sel), ("", "id1"))
 
     def test_popups_are_closed_like_esc_and_the_hidden_draft_is_left_alone(self):
-        for opener, attr in (("ctrl+p", "picker"), ("ctrl+o", "settingsui"), ("ctrl+f", "edit")):
+        for opener, attr in (("ctrl+p", "picker"), ("ctrl+s", "settingsui"), ("ctrl+f", "edit")):
             b = board()
             b.handle("paste", "draft")
             b.handle(opener)
@@ -315,7 +358,7 @@ class CtrlC(unittest.TestCase):
             self.assertIsNone(getattr(b, attr))
             self.assertEqual(b.input, "draft")
 
-    def test_confirmation_help_and_peek_are_dismissed_not_confirmed(self):
+    def test_confirmation_and_help_are_dismissed_not_confirmed(self):
         b = board()
         b.handle("down")
         b.handle("ctrl+x")
@@ -481,21 +524,26 @@ class PasteChips(unittest.TestCase):
 
 
 class Display(unittest.TestCase):
-    def test_line_breaks_show_as_a_glyph_and_the_end_of_a_long_prompt_stays_visible(self):
+    def test_a_long_prompt_grows_into_rows_that_show_all_of_it(self):
         b = board()
         b.handle("paste", "start of it\n" + "middle " * 40 + "THE END")
-        lines, caret = ab.compose(b, 80, 20)
-        prompt = next(ab.plain(l) for l in lines if l.segs and "❯" in ab.plain(l))
-        self.assertIn("THE END", prompt)
-        self.assertNotIn("\n", prompt)
-        self.assertLessEqual(ab.seg_width(next(l for l in lines if "❯" in ab.plain(l)).segs), 80)
-        self.assertIsNotNone(caret)
+        lines, caret = ab.compose(b, 80, 40)
+        first = next(i for i, l in enumerate(lines) if "❯" in ab.plain(l))
+        rows = [ab.plain(l) for l in lines[first:-1]]
+        self.assertGreater(len(rows), 3)
+        self.assertTrue(rows[0].startswith(" ❯ start of it"))
+        self.assertEqual(sum(r.count("middle") for r in rows), 40)
+        self.assertTrue(" ".join(r.strip() for r in rows).endswith("middle THE END"))
+        self.assertTrue(all(ab.seg_width(l.segs) <= 80 for l in lines))
+        self.assertEqual(caret[0], len(lines) - 2)  # on the prompt's last row, at the end of the text
 
-    def test_glyph_for_breaks_in_a_short_prompt(self):
+    def test_a_line_break_starts_a_new_row(self):
         b = board()
         b.handle("paste", "one\ntwo")
-        text = "\n".join(ab.plain(l) for l in ab.compose(b, 100, 20)[0])
-        self.assertIn("one ⏎ two", text)
+        rows = [ab.plain(l) for l in ab.compose(b, 100, 20)[0]]
+        i = next(i for i, r in enumerate(rows) if "❯" in r)
+        self.assertTrue(rows[i].startswith(" ❯ one "))
+        self.assertEqual(rows[i + 1].rstrip(), "   two")
 
     def test_fit_tail(self):
         self.assertEqual(ab.fit_tail("abcdef", 4), "…def")

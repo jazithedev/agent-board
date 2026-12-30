@@ -151,6 +151,40 @@ class Discovery(unittest.TestCase):
         entries = slash.discover("/no/such/project", Path(tempfile.mkdtemp()))
         self.assertGreater(len(entries), 60)
 
+    def plugin_with_manifest(self, skills):
+        root = self.home / ".claude" / "plugins" / "synced" / "org" / "nested~g2"
+        write(root / ".claude-plugin" / "plugin.json", json.dumps({"name": "nested", "skills": skills}))
+        return root
+
+    def test_skills_the_manifest_lists_in_category_folders_are_found(self):
+        root = self.plugin_with_manifest(["./skills/engineering/grill-with-docs"])
+        skill(root / "skills" / "engineering", "grill-with-docs", "listed")
+        skill(root / "skills" / "in-progress", "draft", "not listed")
+        names = self.names()
+        self.assertIn("nested:grill-with-docs", names)
+        self.assertNotIn("nested:draft", names)
+
+    def test_a_manifest_can_name_one_folder_that_holds_several_skills(self):
+        root = self.plugin_with_manifest("./extra/")
+        skill(root / "extra", "polish", "in the named folder")
+        skill(root / "skills", "usual", "in the default folder")
+        names = self.names()
+        self.assertIn("nested:polish", names)
+        self.assertIn("nested:usual", names)
+
+    def test_an_installed_plugin_manifest_is_read_too(self):
+        root = self.home / "nested-installed"
+        write(root / ".claude-plugin" / "plugin.json", json.dumps({"skills": ["./skills/engineering/triage"]}))
+        skill(root / "skills" / "engineering", "triage", "listed")
+        write(self.home / ".claude" / "plugins" / "installed_plugins.json", json.dumps({"plugins": {
+            "nested@market": [{"scope": "user", "installPath": str(root)}]}}))
+        self.assertIn("nested:triage", self.names())
+
+    def test_a_manifest_path_outside_the_plugin_or_of_the_wrong_type_is_ignored(self):
+        root = self.plugin_with_manifest(["../outside", 7, "./missing"])
+        skill(root.parent / "outside", "stray", "not part of the plugin")
+        self.assertFalse([n for n in self.names() if n.startswith("nested:")])
+
     def test_it_is_fast_enough_to_run_when_you_press_slash(self):
         import time
 
@@ -314,13 +348,33 @@ class InThePrompt(unittest.TestCase):
         effect = b2.handle("enter")
         self.assertEqual(effect.prompt, "/srv/www/x")
 
-    def test_only_a_leading_slash_counts(self):
+    def test_a_slash_after_other_text_opens_the_list(self):
         b = board()
-        type_(b, "fix /help")
+        type_(b, "Create a mod /")
+        self.assertEqual(b.slash_query(), "")
+        type_(b, "he")
+        self.assertEqual(b.slash_query(), "he")
+        self.assertIn("help", [e.name for e in b.slash_view()[0]])
+
+    def test_a_slash_inside_a_word_or_after_a_space_never_opens_it(self):
+        b = board()
+        type_(b, "a/")
         self.assertIsNone(b.slash_query())
         b2 = board()
-        type_(b2, "a/")
+        type_(b2, "fix /help ")
         self.assertIsNone(b2.slash_query())
+
+    def test_tab_replaces_only_the_slash_word(self):
+        b = board()
+        type_(b, "Create a mod /hel")
+        b.handle("tab")
+        self.assertEqual(b.input, "Create a mod /help ")
+
+    def test_enter_on_a_fully_typed_mid_prompt_command_still_sends(self):
+        b = board()
+        type_(b, "fix /help")
+        effect = b.handle("enter")
+        self.assertEqual(effect.prompt, "fix /help")
 
     def test_it_stays_closed_when_the_focus_is_not_on_the_prompt(self):
         b = board()

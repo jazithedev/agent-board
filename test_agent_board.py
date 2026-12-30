@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,8 +35,8 @@ class DeriveTags(unittest.TestCase):
         )
 
     def test_pr_from_urls_and_bang_notation(self):
-        self.assertEqual(self.labels("see https://gitlab.com/x/y/-/merge_requests/328"), ["PR #328"])
-        self.assertEqual(self.labels("merged !305 and !310"), ["PR #305", "PR #310"])
+        self.assertEqual(self.labels("see https://gitlab.com/x/y/-/merge_requests/328"), ["MR !328"])
+        self.assertEqual(self.labels("merged !305 and !310"), ["MR !305", "MR !310"])
 
     def test_ignores_standards_that_look_like_tickets(self):
         self.assertEqual(self.labels("use UTF-8 and SHA-256, see PRD-007 and ADR-2"), [])
@@ -43,8 +44,8 @@ class DeriveTags(unittest.TestCase):
     def test_plain_text_has_no_tags(self):
         self.assertEqual(self.labels("Create a mod for dashboards"), [])
 
-    def test_ticket_cap_and_dedupe(self):
-        self.assertEqual(self.labels("AM-1 AM-1 AM-2 AM-3"), ["Ticket: AM-1", "Ticket: AM-2"])
+    def test_a_ticket_named_twice_is_one_tag(self):
+        self.assertEqual(self.labels("AM-1 AM-1 AM-2 AM-3"), ["Ticket: AM-1", "Ticket: AM-2", "Ticket: AM-3"])
 
 
 class Projects(unittest.TestCase):
@@ -73,9 +74,9 @@ class Loading(unittest.TestCase):
         rows = [{"id": "abc12345", "name": "my job", "state": "working", "cwd": "/srv/www/scum-map/.claude/worktrees/x",
                  "startedAt": 1_790_000_000_000}]
         run = lambda *a, **k: SimpleNamespace(stdout=json.dumps(rows))
-        [s] = ab.load_sessions(run=run, jobs_dir=jobs)
+        [s] = ab.load_sessions(run=run, jobs_dir=jobs, remotes=lambda path: None)
         self.assertEqual((s.project, s.branch, s.worktree, s.group), ("scum-map", "worktree-x", "x", "working"))
-        self.assertEqual([t.label for t in s.auto_tags], ["Code Review", "Ticket: AM-77", "PR #9"])
+        self.assertEqual([t.label for t in s.auto_tags], ["Ticket: AM-77", "PR #9"])
 
     def test_falls_back_to_scanning_jobs_when_cli_fails(self):
         jobs = Path(tempfile.mkdtemp())
@@ -91,11 +92,36 @@ class Interaction(unittest.TestCase):
     def setUp(self):
         self.b = board([make(1, "working", "alpha"), make(2, "done", "beta", updated=10), make(3, "done", "gamma", updated=20)])
 
-    def test_down_from_input_selects_first_visible_row_and_up_returns(self):
+    def test_down_from_input_selects_first_visible_row_and_esc_returns(self):
         self.b.handle("down")
         self.assertEqual(self.b.sel, "id1")
-        self.b.handle("up")
+        self.b.handle("esc")
         self.assertIsNone(self.b.sel)
+
+    def test_home_and_end_jump_to_the_first_and_last_session(self):
+        self.b.handle("down")
+        self.b.handle("end")
+        self.assertEqual(self.b.sel, self.b.flat()[-1].id)
+        self.b.handle("home")
+        self.assertEqual(self.b.sel, self.b.flat()[0].id)
+
+    def test_home_and_end_in_the_prompt_still_move_the_caret(self):
+        self.b.handle("paste", "abc")
+        self.b.handle("home")
+        self.assertIsNone(self.b.sel)
+        self.assertEqual(self.b.cursor, 0)
+        self.b.handle("end")
+        self.assertEqual(self.b.cursor, 3)
+
+    def test_up_stops_at_the_first_session_as_down_stops_at_the_last(self):
+        self.b.handle("down")
+        self.b.handle("down")
+        for _ in range(5):
+            self.b.handle("up")
+        self.assertEqual(self.b.sel, self.b.flat()[0].id)  # never wraps around to the bottom of the list
+        for _ in range(5):
+            self.b.handle("down")
+        self.assertEqual(self.b.sel, self.b.flat()[-1].id)
 
     def test_enter_and_right_attach(self):
         self.b.handle("down")
@@ -206,9 +232,9 @@ class Interaction(unittest.TestCase):
         self.assertIsNone(self.b.sel)
         self.assertEqual(self.b.handle("esc"), ab.Effect("quit"))
 
-    def test_ctrl_s_switches_to_project_view_with_one_group_per_project(self):
+    def test_ctrl_b_groups_by_project_with_one_group_per_project(self):
         self.b.sessions.append(make(4, project="other"))
-        self.b.handle("ctrl+s")
+        self.b.handle("ctrl+b")
         self.assertEqual(sorted(g[0] for g in self.b.groups()), ["other", "scum-map"])
 
     def test_question_mark_opens_help_only_with_empty_input(self):
@@ -251,8 +277,30 @@ class RenameInTheList(unittest.TestCase):
     def test_the_row_turns_into_the_edit_field_prefilled_with_the_current_name(self):
         lines, _ = self.screen()
         row = lines[self.row_of(lines, "beta")]
-        self.assertIn("edit", {style for _, style in row.segs})
-        self.assertIn("beta", ab.plain(row))
+        self.assertIn(("beta", "edit_sel"), row.segs)  # shown selected: typing replaces it
+        self.keys("end")
+        lines, _ = self.screen()
+        self.assertIn(("beta", "edit"), lines[self.row_of(lines, "beta")].segs)
+
+    def test_typing_replaces_the_whole_old_name(self):
+        self.keys("char:G", "char:o")
+        self.assertEqual(self.b.edit["text"], "Go")
+        self.keys("enter")
+        self.assertEqual(self.b.name_of(self.b.selected()), "Go")
+
+    def test_a_paste_replaces_the_whole_old_name(self):
+        self.b._handle_paste("pasted")
+        self.assertEqual((self.b.edit["text"], self.b.edit["cursor"]), ("pasted", 6))
+
+    def test_backspace_clears_the_selected_name_in_one_go(self):
+        self.keys("backspace")
+        self.assertEqual(self.b.edit["text"], "")
+
+    def test_a_caret_move_keeps_the_name_and_lets_go_of_the_selection(self):
+        self.keys("home", "char:X")
+        self.assertEqual(self.b.edit["text"], "Xbeta")
+        self.keys("esc", "ctrl+r", "right", "char:!")
+        self.assertEqual(self.b.edit["text"], "beta!")
 
     def test_the_bottom_prompt_is_untouched_and_no_rename_prompt_appears_there(self):
         lines, _ = self.screen()
@@ -268,6 +316,49 @@ class RenameInTheList(unittest.TestCase):
         self.assertEqual(caret[0], y)
         row = ab.plain(lines[y])
         self.assertEqual(caret[1], row.index("beta") + len("beta"))
+
+    def keys(self, *keys):
+        for k in keys:
+            self.b.handle("char", k[5:]) if k.startswith("char:") else self.b.handle(k)
+
+    def test_the_caret_moves_and_typing_goes_in_where_it_is(self):
+        self.keys("end", "left", "left", "char:X")  # be|ta
+        self.assertEqual(self.b.edit["text"], "beXta")
+        self.keys("home", "char:[", "end", "char:]")
+        self.assertEqual(self.b.edit["text"], "[beXta]")
+        self.keys("left", "backspace", "home", "delete")  # removes the a before ] and then the [
+        self.assertEqual(self.b.edit["text"], "beXt]")
+        self.keys("right", "right", "right", "right", "right", "right")  # stops at the end
+        self.assertEqual(self.b.edit["cursor"], len("beXt]"))
+
+    def test_words_are_skipped_and_deleted_with_ctrl_and_alt(self):
+        self.keys("ctrl+u", *[f"char:{c}" for c in "fix the login bug"])
+        self.keys("ctrl+left", "ctrl+left")
+        self.assertEqual(self.b.edit["cursor"], len("fix the "))
+        self.keys("alt+right")
+        self.assertEqual(self.b.edit["cursor"], len("fix the login"))
+        self.keys("ctrl+w")
+        self.assertEqual(self.b.edit["text"], "fix the  bug")
+
+    def test_a_paste_goes_in_at_the_caret(self):
+        self.keys("home", "right", "right")
+        self.b._handle_paste("XY")
+        self.assertEqual(self.b.edit["text"], "beXYta")
+        self.assertEqual(self.b.edit["cursor"], 4)
+
+    def test_the_screen_caret_follows_the_edit_caret(self):
+        self.keys("end", "left", "left")
+        lines, caret = self.screen()
+        y = self.row_of(lines, "beta")
+        self.assertEqual(caret, (y, ab.plain(lines[y]).index("beta") + 2))
+
+    def test_the_find_bar_moves_its_caret_too(self):
+        self.keys("esc")
+        self.b.sel = None
+        self.b.handle("ctrl+f")
+        self.keys("char:b", "char:t", "left", "char:e")
+        self.assertEqual(self.b.edit["text"], "bet")
+        self.assertEqual(self.b.query, "bet")
 
     def test_typing_shows_up_in_the_row_as_you_type_and_the_cursor_follows(self):
         for _ in "beta":
@@ -319,7 +410,7 @@ class RenameInTheList(unittest.TestCase):
 
     def test_it_works_in_the_by_project_view_too(self):
         self.b.handle("esc")
-        self.b.handle("ctrl+s")
+        self.b.handle("ctrl+b")
         self.b.handle("ctrl+r")
         lines, caret = self.screen()
         self.assertEqual(caret[0], self.row_of(lines, "beta"))
@@ -532,6 +623,29 @@ class IdleSessions(unittest.TestCase):
             s = self.build({}, {"inFlight": {"tasks": 0, "queued": 0, "drainableMonitors": 0, key: 1}})
             self.assertEqual(s.group, "working", key)
 
+    def test_a_turn_that_ended_with_a_background_task_running_is_waiting_on_it(self):
+        # what Claude Code writes while a `run_in_background` command is still going after the turn ended
+        state = {"tempo": "idle", "inFlight": {"tasks": 1, "queued": 0, "kinds": ["local_bash"], "drainableMonitors": 0},
+                 "fan": [{"id": "be8w1ny2d", "kind": "shell", "label": "gh pr checks 28957 --watch", "startedAt": 1_790_000_000_000}]}
+        s = self.build({"status": "busy"}, state)
+        self.assertEqual(s.group, "working")
+        self.assertEqual(s.waiting_on, ["gh pr checks 28957 --watch"])
+
+    def test_a_task_without_a_label_is_named_by_its_kind(self):
+        state = {"inFlight": {"tasks": 1, "queued": 0, "kinds": ["local_bash"], "drainableMonitors": 0}}
+        self.assertEqual(self.build({"status": "busy"}, state).waiting_on, ["a shell command"])
+
+    def test_a_session_still_in_its_turn_is_not_waiting_on_anything(self):
+        state = {"tempo": "active", "inFlight": {"tasks": 1, "queued": 0, "kinds": ["local_bash"], "drainableMonitors": 0},
+                 "fan": [{"kind": "shell", "label": "sleep 100"}]}
+        self.assertEqual(self.build({"status": "busy"}, state).waiting_on, [])
+
+    def test_the_row_says_what_it_is_waiting_on_instead_of_spinning(self):
+        b = board([make(1, "working", "sentry issue investigation", detail="waiting on CI for fc42f86", waiting_on=["gh pr checks 28957 --watch"])])
+        (first,) = ab.row_lines(b, b.sessions[0], 110, False)
+        self.assertIn(ab.WAITING_MARK, ab.plain(first))
+        self.assertNotIn(ab.SPINNER[b.tick % len(ab.SPINNER)], ab.plain(first))
+
     def test_finished_and_awaiting_sessions_are_unaffected(self):
         self.assertEqual(self.build({"state": "done"}, {"state": "done"}).group, "done")
         self.assertEqual(self.build({"state": "waiting"}, {"state": "waiting"}).group, "awaiting")
@@ -544,11 +658,10 @@ class IdleSessions(unittest.TestCase):
         self.assertEqual([g[0] for g in b.groups()], ["Working", "Idle", "Completed"])
         self.assertEqual(b.counts(), {"awaiting": 0, "working": 1, "idle": 1, "done": 1})
 
-    def test_the_summary_mentions_idle_only_when_there_is_one(self):
-        quiet = board([make(1, "working", "a")])
-        self.assertNotIn("idle", ab.plain(ab.compose(quiet, 120, 20)[0][1]))
+    def test_the_sessions_numbers_are_awaiting_working_idle_done(self):
         b = board([make(1, "working", "a"), make(2, "working", "b", idle=True)])
-        self.assertIn("1 idle", ab.plain(ab.compose(b, 120, 20)[0][1]))
+        self.assertEqual(ab.tab_numbers(b, "sessions"), [(1, "work"), (1, "dim")])
+        self.assertIn("Sessions (1·1)", ab.plain(ab.compose(b, 120, 20)[0][1]))
 
     def test_the_idle_row_is_drawn_with_its_own_icon_and_age_since_it_stopped(self):
         s = make(2, "working", "quiet one", idle=True, updated=600)
@@ -559,10 +672,18 @@ class IdleSessions(unittest.TestCase):
         self.assertIn("10m", row)  # how long ago it stopped, not how long it has been running
         self.assertIn("Idle", text)
 
-    def test_stopping_an_idle_session_offers_stop_not_delete(self):
+    def test_ctrl_x_on_an_idle_session_offers_to_delete_it(self):
         b = board([make(1, "working", "quiet one", idle=True)])
         b.handle("down")
-        self.assertIn("stop", ab.plain(ab.Line(ab._hint_segs(b))))
+        self.assertIn("ctrl+x delete", ab.plain(ab.Line(ab._hint_segs(b))))
+        b.handle("ctrl+x")
+        self.assertEqual(b.confirm["kind"], "remove")
+        self.assertEqual(b.handle("char", "x").kind, "remove")
+
+    def test_ctrl_x_on_a_working_session_still_only_stops_it(self):
+        b = board([make(1, "working", "busy one")])
+        b.handle("down")
+        self.assertIn("ctrl+x stop", ab.plain(ab.Line(ab._hint_segs(b))))
         b.handle("ctrl+x")
         self.assertEqual(b.confirm["kind"], "stop")
 
@@ -610,7 +731,7 @@ class TagSystem(unittest.TestCase):
         self.assertEqual(self.b.tagpicker_items(), [("tag", "Bug")])
         self.b.handle("ctrl+u")
         self.type("code review")
-        self.assertEqual(self.b.tagpicker_items(), [])
+        self.assertEqual(self.b.tagpicker_items(), [("auto", "Code Review")])
 
     def test_rename_updates_library_and_every_session(self):
         self.b.handle("enter")
@@ -652,11 +773,12 @@ class TagSystem(unittest.TestCase):
         self.assertIn("[x]", row)
         self.assertIn("derived", row)
 
-    def test_derived_tag_cannot_be_toggled_and_explains_why(self):
+    def test_enter_on_a_library_tag_the_session_has_by_itself_hides_it(self):
         self.b.meta.library = ["Code Review", "Bug"]
         self.b.handle("enter")  # the cursor is on "Code Review", derived for this session
         self.assertEqual(self.applied(), [])
-        self.assertIn("can't be toggled", self.b.msg)
+        self.assertIn("hid “Code Review”", self.b.msg)
+        self.assertNotIn("Code Review", [t.label for t in self.b.tags_of(self.b.selected())])
 
     def test_manual_tag_is_checked_without_the_derived_marker(self):
         self.b.handle("down")
@@ -687,7 +809,7 @@ class TagSystem(unittest.TestCase):
         text = "\n".join(ab.plain(l) for l in ab.compose(self.b, 100, 24)[0])
         self.assertIn("[x]", text)
         self.assertIn("[ ]", text)
-        self.assertIn("derived: Code Review, Ticket: AM-5", text)
+        self.assertIn("[x]  Ticket: AM-5   derived", text)
 
 
 class AutoTagging(unittest.TestCase):
@@ -814,7 +936,30 @@ class AccountLimits(unittest.TestCase):
                 self.assertLessEqual(ab.seg_width(line.segs), width, ab.plain(line))
         crowded = board([make(i, "done", f"s{i}", updated=i) for i in range(30)])
         crowded.limits = ab.demo_limits(NOW)
-        self.assertNotIn("LIMITS", "\n".join(ab.plain(l) for l in ab.compose(crowded, 110, 16)[0]))
+        self.assertNotIn("LIMITS", "\n".join(ab.plain(l) for l in ab.compose(crowded, 110, 16)[0]))  # too short to keep a usable list
+
+    def test_panels_stay_pinned_under_a_list_that_scrolls(self):
+        crowded = board([make(i, "done", f"s{i}", updated=i) for i in range(30)])
+        crowded.limits = ab.demo_limits(NOW)
+        crowded.usage = ab.demo_usage()
+        crowded.sel = crowded.flat()[-1].id
+        lines = [ab.plain(l) for l in ab.compose(crowded, 120, 50)[0]]
+        limits_at = next(i for i, l in enumerate(lines) if "LIMITS" in l)
+        usage_at = next(i for i, l in enumerate(lines) if "USAGE" in l)
+        self.assertEqual(limits_at, len(lines) - 6)  # still right above the rule, input and hint
+        self.assertLess(usage_at, limits_at)
+        last = crowded.flat()[-1].name
+        last_at = next(i for i, l in enumerate(lines) if re.search(rf"\b{last}\b", l))
+        self.assertLess(last_at, usage_at)  # the selected last session scrolls into view above the panels
+        self.assertEqual(lines[usage_at - 1].strip(), "")
+
+    def test_usage_panel_is_dropped_before_the_list_gets_cramped(self):
+        crowded = board([make(i, "done", f"s{i}", updated=i) for i in range(30)])
+        crowded.limits = ab.demo_limits(NOW)
+        crowded.usage = ab.demo_usage()
+        text = "\n".join(ab.plain(l) for l in ab.compose(crowded, 120, 26)[0])
+        self.assertIn("LIMITS", text)
+        self.assertNotIn("USAGE", text)
 
     def test_usage_panel_gives_way_to_limits_not_the_other_way_round(self):
         b = board([make(1)])
@@ -872,14 +1017,40 @@ class ClickToOpen(unittest.TestCase):
         ab.mouse_event(sel, self.b, y, x, curses.BUTTON1_PRESSED, lines)
         return ab.mouse_event(sel, self.b, y, x, curses.BUTTON1_RELEASED, lines)
 
-    def test_clicking_a_session_selects_it_and_queues_opening_it(self):
+    def double_click(self, y, x=5):
+        self.click(y, x)
+        return self.click(y, x)
+
+    def test_clicking_a_session_only_selects_it(self):
         self.assertIsNone(self.click(self.rows["id2"]))
+        self.assertEqual(self.b.sel, "id2")
+        self.assertIsNone(self.b.queued_effect)
+
+    def test_double_clicking_a_session_queues_opening_it(self):
+        self.assertIsNone(self.double_click(self.rows["id2"]))
         self.assertEqual(self.b.sel, "id2")
         self.assertEqual(self.b.queued_effect, ab.Effect("attach", session_id="id2"))
 
-    def test_the_detail_line_of_a_session_opens_it_too(self):
-        self.click(self.rows["id1"] + 1)
-        self.assertEqual(self.b.queued_effect, ab.Effect("attach", session_id="id1"))
+    def test_a_session_is_one_line_without_its_detail_or_branch(self):
+        b = board([make(1, "working", "alpha", detail="Running the test suite", branch="worktree-alpha")])
+        (row,) = ab.row_lines(b, b.sessions[0], 110, False)
+        self.assertIn("alpha", ab.plain(row))
+        self.assertNotIn("Running the test suite", ab.plain(row))
+        self.assertNotIn("worktree-alpha", ab.plain(row))
+
+    def test_two_slow_clicks_do_not_open_a_session(self):
+        clock = [ab.time.time()]
+        self.b.now = lambda: clock[0]
+        self.click(self.rows["id1"])
+        clock[0] += ab.DOUBLE_CLICK_SECONDS + 0.1
+        self.click(self.rows["id1"])
+        self.assertIsNone(self.b.queued_effect)
+
+    def test_clicks_on_two_different_sessions_open_neither(self):
+        self.click(self.rows["id1"])
+        self.click(self.rows["id2"])
+        self.assertEqual(self.b.sel, "id2")
+        self.assertIsNone(self.b.queued_effect)
 
     def test_clicking_a_group_header_or_empty_space_opens_nothing(self):
         self.click(ab.HEADER_ROWS)  # the first group header
@@ -899,12 +1070,12 @@ class ClickToOpen(unittest.TestCase):
 
     def test_nothing_opens_while_a_popup_is_up(self):
         self.b.handle("ctrl+p")
-        self.click(self.rows["id1"])
+        self.double_click(self.rows["id1"])
         self.assertIsNone(self.b.queued_effect)
 
     def test_a_draft_in_the_prompt_is_kept_when_a_click_opens_a_session(self):
         self.b.handle("paste", "half written")
-        self.click(self.rows["id1"])
+        self.double_click(self.rows["id1"])
         self.assertEqual(self.b.input, "half written")
         self.assertEqual(self.b.queued_effect.kind, "attach")
 
@@ -1087,12 +1258,11 @@ class Branding(unittest.TestCase):
         lines = [ab.plain(l) for l in ab.compose(b, 110, 24)[0]]
         first_row = {sid: min(y for y, owner in b.hit.items() if owner == sid) for sid in ("id1", "id2")}
         for sid, name in (("id1", "alpha"), ("id2", "beta")):
-            self.assertIn(name, lines[first_row[sid]])  # the name row; the detail row below belongs to it too
-        self.assertEqual(b.hit[first_row["id1"] + 1], "id1")
+            self.assertIn(name, lines[first_row[sid]])
 
     def test_overlays_stay_clear_of_the_header_rows(self):
         b = board([make(1)])
-        for opener in ("ctrl+p", "ctrl+o"):
+        for opener in ("ctrl+p", "ctrl+s"):
             b.handle(opener)
             lines = [ab.plain(l) for l in ab.compose(b, 110, 24)[0]]
             self.assertIn("Agent Board", lines[1])
@@ -1110,7 +1280,7 @@ class Branding(unittest.TestCase):
         b.prs = ab.prs.PrData(fetched_at=NOW - 120)
         styles = {style for text, style in ab.strip_segs(b, 120) if text.strip()}
         self.assertNotIn("faint", styles)
-        self.assertTrue(styles & {"strip", "strip_bold", "accent", "wait", "done"})
+        self.assertTrue(styles & {"dim", "wait"})
 
     def test_total_height_is_unchanged_by_the_extra_row(self):
         for height in (12, 24, 40):
@@ -1156,6 +1326,27 @@ class Rendering(unittest.TestCase):
         lines, _ = ab.compose(b, 100, 14)
         self.assertIn("s29", "\n".join(ab.plain(l) for l in lines))
 
+    def test_scrolling_back_up_to_a_groups_first_session_shows_its_heading(self):
+        b = board([make(i, "waiting", f"w{i}", updated=i) for i in range(3)] + [make(i, "done", f"s{i}", updated=i) for i in range(3, 30)])
+        b.sel = "id29"
+        ab.compose(b, 100, 14)
+        b.sel = "id3"  # the first Completed session
+        text = "\n".join(ab.plain(l) for l in ab.compose(b, 100, 14)[0])
+        self.assertIn("Completed", text)
+        b.sel = "id0"  # the very first session
+        text = "\n".join(ab.plain(l) for l in ab.compose(b, 100, 14)[0])
+        self.assertIn("Awaiting input", text)
+        self.assertEqual(b.scroll, 0)
+
+    def test_returning_to_the_prompt_scrolls_the_list_back_to_the_top(self):
+        b = board([make(i, "waiting", f"w{i}", updated=i) for i in range(3)] + [make(i, "done", f"s{i}", updated=i) for i in range(3, 30)])
+        b.sel = "id29"
+        ab.compose(b, 100, 14)
+        b.sel = None
+        text = "\n".join(ab.plain(l) for l in ab.compose(b, 100, 14)[0])
+        self.assertEqual(b.scroll, 0)
+        self.assertIn("Awaiting input", text)
+
     def test_caret_only_when_input_is_focused(self):
         b = board([make(1)])
         self.assertIsNotNone(ab.compose(b, 100, 20)[1])
@@ -1171,3 +1362,62 @@ class Rendering(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TagsFromTheLiveWorktree(unittest.TestCase):
+    """A session that moved into a worktree after it started has no worktree recorded; its folder and branch still name the ticket."""
+
+    ROW = {"id": "4c102866", "name": "sentry issue investigation", "state": "working", "status": "busy",
+           "cwd": "/srv/www/tools/.claude/worktrees/task+BI-5008-idempotent-auto-reply-success"}
+    STATE = {"state": "working", "cwd": "/srv/www/tools", "originCwd": "/srv/www/tools", "worktreePath": None,
+             "worktreeBranch": None, "intent": "Analyse this Sentry issue", "detail": "rerunning ECS alone"}
+
+    def test_the_worktree_folder_names_the_ticket(self):
+        s = ab.build_session(self.ROW, self.STATE)
+        self.assertIn("Ticket: BI-5008", [t.label for t in s.auto_tags])
+        self.assertEqual(s.project, "tools")
+
+    def test_the_branch_checked_out_there_counts_too(self):
+        row = dict(self.ROW, cwd="/srv/www/tools/.claude/worktrees/agent-a4af31021f9eab975")
+        s = ab.build_session(row, self.STATE, live_branch="task/BI-5011-aggregate-owns-success-rules")
+        self.assertEqual([t.label for t in s.auto_tags], ["Ticket: BI-5011"])
+
+    def test_the_branch_is_looked_up_only_for_a_worktree_folder_and_only_once(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="task/BI-5008-x\n")
+
+        lookup = ab.BranchLookup(run, now=lambda: NOW)
+        self.assertEqual(lookup("/srv/www/tools/.claude/worktrees/w1"), "task/BI-5008-x")
+        self.assertEqual(lookup("/srv/www/tools/.claude/worktrees/w1"), "task/BI-5008-x")
+        self.assertEqual(lookup("/srv/www/tools"), "")  # the main checkout's branch says nothing about one session
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], ["git", "-C", "/srv/www/tools/.claude/worktrees/w1", "branch", "--show-current"])
+
+
+class DecisionRecords(unittest.TestCase):
+    """Architecture Decision Records (BE-0012, ADR-0020) and product Decision Records (DR#1, RM DR#1) are tagged as such, not as tickets."""
+
+    def labels(self, *src):
+        return [t.label for t in ab.derive_tags(*src)]
+
+    def test_a_zero_padded_key_is_an_adr_not_a_ticket(self):
+        self.assertEqual(self.labels("then wrote BE-0012 and BE-0013 for BI-5008"), ["Ticket: BI-5008", "ADR: BE-0012", "ADR: BE-0013"])
+
+    def test_adr_numbers_are_adrs(self):
+        self.assertEqual(self.labels("see ADR-0020 and ADR-001"), ["ADR: ADR-0020", "ADR: ADR-001"])
+
+    def test_decision_records_in_their_usual_spellings(self):
+        self.assertEqual(self.labels("per DR #1, option 2"), ["DR: #1"])
+        self.assertEqual(self.labels("RM DR#1 settled this"), ["DR: RM#1"])
+        self.assertEqual(self.labels("as DR: LRT#2 says"), ["DR: LRT#2"])
+
+    def test_other_hash_numbers_are_not_decision_records(self):
+        self.assertEqual(self.labels("AC#3 and PR#2 of the stack"), ["PR #2"])
+
+    def test_they_get_their_own_colours(self):
+        self.assertEqual(ab.tag_style(ab.Tag("ADR: BE-0012", "adr")), "tag_adr")
+        self.assertIn("tag_adr", ab._theme())
+        self.assertIn("tag_dr", ab._theme())
