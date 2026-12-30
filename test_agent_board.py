@@ -35,8 +35,8 @@ class DeriveTags(unittest.TestCase):
         )
 
     def test_pr_from_urls_and_bang_notation(self):
-        self.assertEqual(self.labels("see https://gitlab.com/x/y/-/merge_requests/328"), ["PR #328"])
-        self.assertEqual(self.labels("merged !305 and !310"), ["PR #305", "PR #310"])
+        self.assertEqual(self.labels("see https://gitlab.com/x/y/-/merge_requests/328"), ["MR !328"])
+        self.assertEqual(self.labels("merged !305 and !310"), ["MR !305", "MR !310"])
 
     def test_ignores_standards_that_look_like_tickets(self):
         self.assertEqual(self.labels("use UTF-8 and SHA-256, see PRD-007 and ADR-2"), [])
@@ -44,8 +44,8 @@ class DeriveTags(unittest.TestCase):
     def test_plain_text_has_no_tags(self):
         self.assertEqual(self.labels("Create a mod for dashboards"), [])
 
-    def test_ticket_cap_and_dedupe(self):
-        self.assertEqual(self.labels("AM-1 AM-1 AM-2 AM-3"), ["Ticket: AM-1", "Ticket: AM-2"])
+    def test_a_ticket_named_twice_is_one_tag(self):
+        self.assertEqual(self.labels("AM-1 AM-1 AM-2 AM-3"), ["Ticket: AM-1", "Ticket: AM-2", "Ticket: AM-3"])
 
 
 class Projects(unittest.TestCase):
@@ -74,9 +74,9 @@ class Loading(unittest.TestCase):
         rows = [{"id": "abc12345", "name": "my job", "state": "working", "cwd": "/srv/www/scum-map/.claude/worktrees/x",
                  "startedAt": 1_790_000_000_000}]
         run = lambda *a, **k: SimpleNamespace(stdout=json.dumps(rows))
-        [s] = ab.load_sessions(run=run, jobs_dir=jobs)
+        [s] = ab.load_sessions(run=run, jobs_dir=jobs, remotes=lambda path: None)
         self.assertEqual((s.project, s.branch, s.worktree, s.group), ("scum-map", "worktree-x", "x", "working"))
-        self.assertEqual([t.label for t in s.auto_tags], ["Code Review", "Ticket: AM-77", "PR #9"])
+        self.assertEqual([t.label for t in s.auto_tags], ["Ticket: AM-77", "PR #9"])
 
     def test_falls_back_to_scanning_jobs_when_cli_fails(self):
         jobs = Path(tempfile.mkdtemp())
@@ -731,7 +731,7 @@ class TagSystem(unittest.TestCase):
         self.assertEqual(self.b.tagpicker_items(), [("tag", "Bug")])
         self.b.handle("ctrl+u")
         self.type("code review")
-        self.assertEqual(self.b.tagpicker_items(), [])
+        self.assertEqual(self.b.tagpicker_items(), [("auto", "Code Review")])
 
     def test_rename_updates_library_and_every_session(self):
         self.b.handle("enter")
@@ -773,11 +773,12 @@ class TagSystem(unittest.TestCase):
         self.assertIn("[x]", row)
         self.assertIn("derived", row)
 
-    def test_derived_tag_cannot_be_toggled_and_explains_why(self):
+    def test_enter_on_a_library_tag_the_session_has_by_itself_hides_it(self):
         self.b.meta.library = ["Code Review", "Bug"]
         self.b.handle("enter")  # the cursor is on "Code Review", derived for this session
         self.assertEqual(self.applied(), [])
-        self.assertIn("can't be toggled", self.b.msg)
+        self.assertIn("hid “Code Review”", self.b.msg)
+        self.assertNotIn("Code Review", [t.label for t in self.b.tags_of(self.b.selected())])
 
     def test_manual_tag_is_checked_without_the_derived_marker(self):
         self.b.handle("down")
@@ -808,7 +809,7 @@ class TagSystem(unittest.TestCase):
         text = "\n".join(ab.plain(l) for l in ab.compose(self.b, 100, 24)[0])
         self.assertIn("[x]", text)
         self.assertIn("[ ]", text)
-        self.assertIn("derived: Code Review, Ticket: AM-5", text)
+        self.assertIn("[x]  Ticket: AM-5   derived", text)
 
 
 class AutoTagging(unittest.TestCase):
@@ -1396,33 +1397,6 @@ class TagsFromTheLiveWorktree(unittest.TestCase):
         self.assertEqual(calls[0], ["git", "-C", "/srv/www/tools/.claude/worktrees/w1", "branch", "--show-current"])
 
 
-class TagsAreKept(unittest.TestCase):
-    """A ticket or PR a session has shown stays on it, even after its summary line moves on."""
-
-    def test_a_tag_from_an_earlier_summary_stays(self):
-        b = board([make(1, "working", "sentry", auto_tags=ab.derive_tags("PR #28957 conflicts resolved; BI-5010"))])
-        b.set_sessions([make(1, "working", "sentry", auto_tags=ab.derive_tags("rerunning ECS alone"))])
-        self.assertEqual([t.label for t in b.tags_of(b.sessions[0])], ["Ticket: BI-5010", "PR #28957"])
-
-    def test_they_survive_a_restart_of_the_board(self):
-        tmp = tempfile.mkdtemp()
-        board([make(1, auto_tags=ab.derive_tags("BI-5010 and PR #28957"))], tmp)  # sees the tags and remembers them
-        again = board([make(1, auto_tags=[])], tmp)
-        self.assertEqual([t.label for t in again.tags_of(again.sessions[0])], ["Ticket: BI-5010", "PR #28957"])
-
-    def test_new_ones_join_up_to_two_of_each_kind_in_order(self):
-        b = board([make(1, auto_tags=ab.derive_tags("Code review of BI-1 PR #10"))])
-        b.set_sessions([make(1, auto_tags=ab.derive_tags("BI-2 BI-3 PR #11 PR #12"))])
-        self.assertEqual([t.label for t in b.tags_of(b.sessions[0])], ["Code Review", "Ticket: BI-1", "Ticket: BI-2", "PR #10", "PR #11"])
-
-    def test_nothing_is_written_when_nothing_new_was_seen(self):
-        b = board([make(1, auto_tags=ab.derive_tags("BI-1"))])
-        saves = []
-        b.meta._save = lambda: saves.append(1)
-        b.set_sessions([make(1, auto_tags=ab.derive_tags("BI-1"))])
-        self.assertEqual(saves, [])
-
-
 class DecisionRecords(unittest.TestCase):
     """Architecture Decision Records (BE-0012, ADR-0020) and product Decision Records (DR#1, RM DR#1) are tagged as such, not as tickets."""
 
@@ -1447,11 +1421,3 @@ class DecisionRecords(unittest.TestCase):
         self.assertEqual(ab.tag_style(ab.Tag("ADR: BE-0012", "adr")), "tag_adr")
         self.assertIn("tag_adr", ab._theme())
         self.assertIn("tag_dr", ab._theme())
-
-    def test_tickets_remembered_before_this_change_become_adrs(self):
-        tmp = tempfile.mkdtemp()
-        first = board([make(1)], tmp)
-        first.meta.sessions["id1"] = {"seen": [["Ticket: BE-0012", "ticket"], ["Ticket: BI-5008", "ticket"]]}
-        first.meta._save()
-        again = board([make(1, auto_tags=[])], tmp)
-        self.assertEqual([t.label for t in again.tags_of(again.sessions[0])], ["Ticket: BI-5008", "ADR: BE-0012"])

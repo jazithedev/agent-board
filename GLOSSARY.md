@@ -9,7 +9,7 @@ A short marker beside a session's title. The board adds some itself, and the use
 _Avoid_: Label, badge
 
 **Worked on**:
-How a session relates to a **Pull Request** it opened, reviewed or merged, or to a **Pull Request** or **Ticket** it was started for. Only this relation earns a **Tag**.
+How a session relates to a **Pull Request** it opened, reviewed or merged, or to a **Pull Request** or **Ticket** it was started for or made a branch for. Only this relation earns a **Tag**.
 _Avoid_: Mentioned, linked, related
 
 **Mentioned**:

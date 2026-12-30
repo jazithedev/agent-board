@@ -39,11 +39,15 @@ Slow work runs on daemon threads so the screen keeps drawing. `Loader` (sessions
 
 ### Sessions started on the user's behalf
 
-Review, fix-conflicts and merge sessions are `claude --bg` runs (`bg_command` + `run_cli`, with cwd set to the PR's project) driven by prompt templates (`CONFLICT_PROMPT`, `MERGE_PROMPT`). Each prompt names the PR as `PR #N` / `MR !N`. That text is how the session gets a `pr` tag (`derive_tags`, capped per kind by `TAG_LIMITS`: two PRs) and its `Session.prs` (every PR number named, uncapped, remembered in meta), and `Board.linked_sessions()` uses those to put the ⟳ on the PR row.
+Review, fix-conflicts and merge sessions are `claude --bg` runs (`bg_command` + `run_cli`, with cwd set to the PR's project) driven by prompt templates (`CONFLICT_PROMPT`, `MERGE_PROMPT`). Each prompt names the PR as `PR #N` / `MR !N`. That text is how the session gets a `pr` tag, and `Board.linked_sessions()` uses the tags to put the ⟳ on the PR row.
+
+### Tags the board derives
+
+`GLOSSARY.md` defines the words: a tag means the session **worked on** something, not that it mentioned it. `derive_tags()` builds them on every load from the first prompt, the title, the turn reports (`timeline.jsonl`) and the worktree branches in the transcript (`HistoryLookup`, which reads only new lines). `Session.auto_tags` holds all of them; `shown_tags()` cuts a row to `TAG_LIMITS` per kind plus `+N`. Nothing derived is saved: meta keeps only the labels the user hid (`hidden`).
 
 ### Persistence
 
-`Meta` (`~/.config/agent-board/meta.json`, overridable with `AGENT_BOARD_META`) is the board's only state file: renames, tags, pins, the tags each session has shown before (`seen`), and settings (`meta.settings`, edited in the `ctrl+s` UI via `settings_fields()`). The board never writes Claude Code's files.
+`Meta` (`~/.config/agent-board/meta.json`, overridable with `AGENT_BOARD_META`) is the board's only state file: renames, tags, pins, the derived tags hidden with `ctrl+g` (`hidden`), and settings (`meta.settings`, edited in the `ctrl+s` UI via `settings_fields()`). The board never writes Claude Code's files.
 
 ## Tests
 

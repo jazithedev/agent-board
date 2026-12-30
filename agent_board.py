@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.43.1"
+__version__ = "0.44.0"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -60,12 +60,12 @@ WAITING_MARK = "⧗"  # a working session whose turn is over, waiting on a backg
 
 TICKET_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,6})\b")
 NOT_A_TICKET = {"UTF", "SHA", "ISO", "PRD", "ADR", "DR", "HTTP", "TLS", "AES", "RFC", "CVE", "PSR", "WI", "MD"}
-PR_RE = re.compile(
-    r"(?:\b(?:PR|MR)\s*#?|pull request\s*#?|merge request\s*#?)(\d+)"
-    r"|/(?:pull|merge_requests)/(\d+)"
-    r"|(?<![\w/])!(\d{2,5})\b",
-    re.IGNORECASE,
+LINK_RE = re.compile(  # a pull request or issue address, with the [text]( of a Markdown link around it
+    r"(?:\[[^\]\n]*\]\()?(?:https?://)?(?:www\.)?([\w-]+(?:\.[\w-]+)+)/([\w./-]+?)/(?:-/)?(pull|merge_requests|issues|work_items)/(\d+)\)?"
 )
+PR_RE = re.compile(r"\b(PR|MR|pull request|merge request)\s*[#!]?(\d+)\b|(?<![\w/])!(\d{2,5})\b", re.IGNORECASE)
+NAMED_TICKET_RE = re.compile(r"\bTicket #(\d+)\b", re.IGNORECASE)  # also how own_references() writes a ticket's address
+HASH_RE = re.compile(r"(?<![\w&#!/])#(\d{1,5})\b")  # "#804", but not AC#3 or a six-digit colour
 MERGING_RE = re.compile(r"\bMerge (PR #|MR !)(\d+) \(")  # how MERGE_PROMPT opens: the session merging that PR
 REVIEW_RE = re.compile(
     r"\bcode[- ]review\b|\breview(?:ing)?\s+(?:the\s+|this\s+|my\s+)?(?:pr|mr|pull|merge|code|changes|diff)\b"
@@ -80,12 +80,12 @@ class Tag:
     kind: str  # review | ticket | pr | custom
 
 
-TAG_LIMITS = {"merging": 1, "review": 1, "ticket": 2, "adr": 2, "dr": 2, "pr": 2}
+TAG_LIMITS = {"merging": 1, "review": 1, "ticket": 2, "adr": 2, "dr": 2, "pr": 2}  # how many a row shows; the rest becomes "+3"
 TAG_ORDER = {"merging": -1, "review": 0, "ticket": 1, "adr": 2, "dr": 3, "pr": 4}
 ADR_RE = re.compile(r"\b(ADR-\d{3,6})\b")  # padded, as ADR series are: ADR-001, ADR-0020
 # a product Decision Record: DR #1, DR#1, "RM DR#1" (RM's first) or "DR: LRT#2"
 DR_RE = re.compile(r"(?:\b([A-Z]{2,5})\s+)?\bDR(?::\s*|\s*)([A-Z]{2,5})?\s?#(\d+)\b")
-TAG_PREFIX = {"Ticket: ": "ticket", "ADR: ": "adr", "DR: ": "dr", "PR #": "pr", "Merging: ": "merging"}
+TAG_PREFIX = {"Ticket: ": "ticket", "ADR: ": "adr", "DR: ": "dr", "PR #": "pr", "MR !": "pr", "Merging: ": "merging"}
 
 
 def is_adr_key(key: str) -> bool:
@@ -101,73 +101,81 @@ def tag_kind(label: str) -> str:
     return next((kind for prefix, kind in TAG_PREFIX.items() if label.startswith(prefix)), "custom")
 
 
-def remembered_tag(label: str, kind: str) -> Tag:
-    """A tag saved in the metadata; one saved as a ticket before ADRs were told apart comes back as an ADR."""
-    if kind == "ticket" and is_adr_key(label.removeprefix("Ticket: ")):
-        return Tag(f"ADR: {label.removeprefix('Ticket: ')}", "adr")
-    return Tag(label, kind)
+def own_references(text: str, remote: Optional[prs.Remote]) -> str:
+    """The text with every address of a pull request or ticket written short ("PR #5", "MR !5", "Ticket #7"). Addresses in
+    another repository go, with their link text; without a known remote none can be told apart, so all stay."""
+
+    def short(m: re.Match) -> str:
+        host, repo, what, number = m.groups()
+        if remote and (host.lower(), repo.lower()) != (f"{remote.provider}.com", remote.repo.lower()):
+            return " "
+        return f" {'Ticket #' if what in ('issues', 'work_items') else 'MR !' if what == 'merge_requests' else 'PR #'}{number} "
+
+    return LINK_RE.sub(short, text)
 
 
-def merge_tags(kept: list[Tag], found: list[Tag]) -> list[Tag]:
-    """Tags seen before stay; newly found ones join while there is room (up to two tickets and two PRs)."""
-    out: list[Tag] = []
-    for t in kept + found:
-        if t.kind not in TAG_LIMITS or any(o.label == t.label for o in out):
-            continue
-        if sum(1 for o in out if o.kind == t.kind) < TAG_LIMITS[t.kind]:
-            out.append(t)
-    return sorted(out, key=lambda t: TAG_ORDER[t.kind])
+def pr_labels(text: str, remote: Optional[prs.Remote] = None) -> list[str]:
+    """The pull requests a text names, in its order: "MR !5" on GitLab and "PR #5" on GitHub, however the text spells them."""
+    found = []
+    for m in PR_RE.finditer(own_references(text, remote)):
+        gitlab = remote.provider == "gitlab" if remote else (m.group(1) or "MR").upper().startswith("M")
+        found.append(f"{'MR !' if gitlab else 'PR #'}{m.group(2) or m.group(3)}")
+    return list(dict.fromkeys(found))
 
 
-def derive_tags(*sources: str) -> list[Tag]:
-    text = "\n".join(s for s in sources if s)
+def ticket_keys(text: str, remote: Optional[prs.Remote] = None) -> list[str]:
+    """The tickets a text names, in its order: Jira keys, and issue numbers as "#804". A bare #804 counts on GitLab only:
+    on GitHub it can be a pull request."""
+    text = own_references(text, remote)
+    for other in (PASTE_CHIP_RE, DR_RE, PR_RE):  # their numbers are not tickets
+        text = other.sub(" ", text)
+    hits = [(m.start(), m.group(1)) for m in TICKET_RE.finditer(text) if m.group(1).split("-")[0] not in NOT_A_TICKET and not is_adr_key(m.group(1))]
+    numbers = [NAMED_TICKET_RE] + ([HASH_RE] if remote and remote.provider == "gitlab" else [])
+    hits += [(m.start(1), f"#{m.group(1)}") for pattern in numbers for m in pattern.finditer(text)]
+    return list(dict.fromkeys(key for _, key in sorted(hits)))
+
+
+def derive_tags(prompt: str, title: str = "", remote: Optional[prs.Remote] = None, reported: tuple[str, ...] = (), branches: tuple[str, ...] = ()) -> list[Tag]:
+    """What a session worked on, as tags. Its first prompt (up to the first blank line: what follows is often pasted) and its title
+    say what it was started for, its turn reports name its pull requests (`reported`, newest first) and its branches their tickets."""
+    text = "\n".join([re.split(r"\n\s*\n", prompt.strip(), maxsplit=1)[0], title])
     tags: list[Tag] = []
     merging = MERGING_RE.search(text)
     if merging:
         tags.append(Tag(f"Merging: {merging.group(1)[-1]}{merging.group(2)}", "merging"))
     if REVIEW_RE.search(text):
         tags.append(Tag("Code Review", "review"))
-    tickets: list[str] = []
-    adrs: list[tuple[int, str]] = [(m.start(), m.group(1)) for m in ADR_RE.finditer(text)]
-    for m in TICKET_RE.finditer(text):
-        key = m.group(1)
-        if key.split("-")[0] in NOT_A_TICKET or key in tickets:
-            continue
-        if is_adr_key(key):
-            adrs.append((m.start(), key))
-        elif len(tickets) < 2:
-            tickets.append(key)
-    tags.extend(Tag(f"Ticket: {k}", "ticket") for k in tickets)
-    adr_keys: list[str] = []
-    for _, key in sorted(adrs):
-        if key not in adr_keys and len(adr_keys) < 2:
-            adr_keys.append(key)
-    tags.extend(Tag(f"ADR: {k}", "adr") for k in adr_keys)
-    drs: list[str] = []
-    for m in DR_RE.finditer(text):
-        label = f"{m.group(1) or m.group(2) or ''}#{m.group(3)}"
-        if label not in drs and len(drs) < 2:
-            drs.append(label)
-    tags.extend(Tag(f"DR: {d}", "dr") for d in drs)
-    prs: list[str] = []
-    for m in PR_RE.finditer(text):
-        number = next(g for g in m.groups() if g)
-        if number not in prs:
-            prs.append(number)
-        if len(prs) == 2:
-            break
-    tags.extend(Tag(f"PR #{n}", "pr") for n in prs)
-    return tags
+    tickets = ticket_keys(text, remote) + [key for key in map(prs.branch_ticket, branches) if key and not is_adr_key(key)]
+    tags += [Tag(f"Ticket: {key}", "ticket") for key in tickets]
+    adrs = list(ADR_RE.finditer(text))
+    adrs += [m for m in TICKET_RE.finditer(text) if m.group(1).split("-")[0] not in NOT_A_TICKET and is_adr_key(m.group(1))]
+    tags += [Tag(f"ADR: {m.group(1)}", "adr") for m in sorted(adrs, key=lambda m: m.start())]
+    tags += [Tag(f"DR: {m.group(1) or m.group(2) or ''}#{m.group(3)}", "dr") for m in DR_RE.finditer(text)]
+    tags += [Tag(label, "pr") for label in [*reported, *pr_labels(text, remote)]]
+    return list(dict.fromkeys(tags))
 
 
-def pr_numbers(*sources: str) -> tuple[int, ...]:
-    """Every PR / MR number a session's text names. Only two become tags; all of them link the session to their PR rows."""
-    found: list[int] = []
-    for m in PR_RE.finditer("\n".join(s for s in sources if s)):
-        number = int(next(g for g in m.groups() if g))
-        if number not in found:
-            found.append(number)
-    return tuple(found)
+def tag_number(tag: Tag) -> str:
+    return re.split(r"[#!]", tag.label)[-1]
+
+
+def tag_search_text(tag: Tag) -> str:
+    """What finds a session by this tag: a pull request by its number however you write it (591, !591, #591, PR #591)."""
+    return f"{tag.label} PR #{tag_number(tag)}" if tag.kind == "pr" else tag.label
+
+
+def shown_tags(tags: list[Tag], query: str = "") -> list[Tag]:
+    """The tags a row has room for: two of a kind, then "+3" for the rest. The ones you search for come first, so you see why a row matched."""
+    words = [w for w in query.lower().split() if any(c.isdigit() for c in w)]
+    out: list[Tag] = []
+    for kind in dict.fromkeys(t.kind for t in tags):
+        same = [t for t in tags if t.kind == kind]
+        limit = TAG_LIMITS.get(kind, len(same))
+        if len(same) > limit:
+            same.sort(key=lambda t: not any(w in tag_search_text(t).lower() for w in words))
+            same = same[:limit] + [Tag(f"+{len(same) - limit}", kind)]
+        out += same
+    return out
 
 
 # ───────────────────────────── model ─────────────────────────────
@@ -195,8 +203,8 @@ class Session:
     tokens: int = 0
     started_at: float = 0.0  # epoch seconds
     updated_at: float = 0.0
-    auto_tags: list[Tag] = field(default_factory=list)
-    prs: tuple[int, ...] = ()  # every PR number its text names (tags hold two at most)
+    auto_tags: list[Tag] = field(default_factory=list)  # all of them; the row shows shown_tags()
+    remote: Optional[prs.Remote] = None  # the project's repository on GitHub or GitLab
     idle: bool = False  # alive and finished its turn, though its last written state still says "working"
     waiting_on: list[str] = field(default_factory=list)  # background tasks it is waiting on after its turn ended
 
@@ -285,7 +293,85 @@ class BranchLookup:
 BRANCHES = BranchLookup()
 
 
-def build_session(row: dict, state: dict, live_branch: str = "") -> Session:
+class RemoteLookup:
+    """The GitHub or GitLab repository behind a project folder, asked of git once per folder (and again after a few minutes)."""
+
+    TTL = 300
+
+    def __init__(self, run: Callable = subprocess.run, now: Callable[[], float] = time.time):
+        self.run, self.now = run, now
+        self.cache: dict[str, tuple[Optional[prs.Remote], float]] = {}
+
+    def __call__(self, path: str) -> Optional[prs.Remote]:
+        if not path:
+            return None
+        hit = self.cache.get(path)
+        if not hit or self.now() - hit[1] >= self.TTL:
+            hit = self.cache[path] = (prs.resolve_remote(path, self.run), self.now())
+        return hit[0]
+
+
+REMOTES = RemoteLookup()
+
+
+@dataclass(frozen=True)
+class History:
+    """What a session's own files say it did, newest first."""
+    prs: tuple[str, ...] = ()  # labels of the pull requests its turn reports name
+    branches: tuple[str, ...] = ()  # branches its worktrees had checked out, deleted ones included
+
+
+class HistoryLookup:
+    """Reads a session's turn reports (timeline.jsonl) and transcript. Each look reads only the lines added since the last one."""
+
+    def __init__(self) -> None:
+        self.files: dict[tuple, tuple[int, dict[str, None]]] = {}  # (path, remote) -> how far it was read, what it named (oldest first)
+        self.lock = threading.Lock()  # the refresh thread and an action may look at the same time
+
+    def __call__(self, timeline: Path, transcript: str, remote: Optional[prs.Remote]) -> History:
+        with self.lock:
+            return History(self._read(str(timeline), remote, self._reported), self._read(transcript, None, self._branch) if transcript else ())
+
+    @staticmethod
+    def _reported(line: bytes, remote: Optional[prs.Remote]) -> list[str]:
+        entry = json.loads(line)
+        return pr_labels(f"{entry.get('text') or ''}\n{entry.get('detail') or ''}", remote)
+
+    @staticmethod
+    def _branch(line: bytes, _: None) -> list[str]:
+        if WORKTREE_MARK.encode() not in line or b'"gitBranch"' not in line:  # most lines: not worth parsing
+            return []
+        entry = json.loads(line)
+        return [entry["gitBranch"]] if entry.get("gitBranch") and worktree_folder(str(entry.get("cwd") or "")) else []
+
+    def _read(self, path: str, remote: Optional[prs.Remote], names: Callable) -> tuple[str, ...]:
+        done, found = self.files.get((path, remote), (0, {}))
+        try:
+            with open(path, "rb") as f:
+                if os.fstat(f.fileno()).st_size < done:  # replaced by a shorter file: start over
+                    done, found = 0, {}
+                f.seek(done)
+                for line in f:
+                    if not line.endswith(b"\n"):  # still being written
+                        break
+                    done += len(line)
+                    try:
+                        named = names(line, remote)
+                    except (ValueError, AttributeError):
+                        continue
+                    for name in named:
+                        found.pop(name, None)  # named again: now the newest
+                        found[name] = None
+        except OSError:
+            pass
+        self.files[(path, remote)] = (done, found)
+        return tuple(reversed(found))
+
+
+HISTORY = HistoryLookup()
+
+
+def build_session(row: dict, state: dict, live_branch: str = "", remote: Optional[prs.Remote] = None, history: Optional[History] = None) -> Session:
     job_id = str(row.get("id") or state.get("daemonShort") or "")
     cwd = str(row.get("cwd") or state.get("cwd") or "")
     origin = str(state.get("originCwd") or "")
@@ -295,6 +381,7 @@ def build_session(row: dict, state: dict, live_branch: str = "") -> Session:
     detail = str(state.get("detail") or "")
     intent = str(state.get("intent") or "")
     branch = str(state.get("worktreeBranch") or "")
+    history = history or History()
     in_flight = state.get("inFlight") if isinstance(state.get("inFlight"), dict) else {}
     still_busy = any(in_flight.get(k) for k in ("tasks", "queued", "drainableMonitors"))
     turn_ended = row.get("status") == "idle" or state.get("tempo") == "idle"
@@ -315,8 +402,10 @@ def build_session(row: dict, state: dict, live_branch: str = "") -> Session:
         tokens=int(state.get("tokens") or 0),
         started_at=started,
         updated_at=updated,
-        auto_tags=derive_tags(name, intent, detail, branch, worktree_folder(cwd), live_branch),
-        prs=pr_numbers(name, intent, detail, branch, worktree_folder(cwd), live_branch),
+        auto_tags=derive_tags(
+            intent, name, remote, reported=(*reversed(pr_labels(detail, remote)), *history.prs), branches=(live_branch, worktree_folder(cwd), branch, *history.branches),
+        ),
+        remote=remote,
         idle=idle,
         waiting_on=background_tasks(state, in_flight) if turn_ended and still_busy else [],
     )
@@ -346,7 +435,7 @@ def scan_jobs(jobs_dir: Path) -> list[dict]:
 
 
 def load_sessions(
-    run: Callable = subprocess.run, jobs_dir: Path = JOBS_DIR, claude: str = CLAUDE
+    run: Callable = subprocess.run, jobs_dir: Path = JOBS_DIR, claude: str = CLAUDE, remotes: Callable[[str], Optional[prs.Remote]] = REMOTES
 ) -> list[Session]:
     try:
         proc = run([claude, "agents", "--json", "--all"], capture_output=True, text=True, timeout=20)
@@ -355,7 +444,15 @@ def load_sessions(
             raise ValueError("unexpected output")
     except (OSError, ValueError, subprocess.SubprocessError):
         rows = scan_jobs(jobs_dir)
-    return [build_session(row, read_state(jobs_dir, str(row.get("id", ""))), BRANCHES(str(row.get("cwd") or ""))) for row in rows if row.get("id")]
+    return [_load_session(row, jobs_dir, remotes) for row in rows if row.get("id")]
+
+
+def _load_session(row: dict, jobs_dir: Path, remotes: Callable[[str], Optional[prs.Remote]]) -> Session:
+    job_id, cwd = str(row["id"]), str(row.get("cwd") or "")
+    state = read_state(jobs_dir, job_id)
+    remote = remotes(project_of(str(state.get("originCwd") or ""), cwd or str(state.get("cwd") or ""), str(state.get("worktreePath") or ""))[1])
+    history = HISTORY(jobs_dir / job_id / "timeline.jsonl", str(state.get("linkScanPath") or ""), remote)
+    return build_session(row, state, BRANCHES(cwd), remote, history)
 
 
 # ───────────────────────────── metadata (renames, tags, pins) ─────────────────────────────
@@ -478,6 +575,9 @@ class Meta:
         structured = any(k in data for k in ("sessions", "library", "rules", "settings"))
         sessions = data.get("sessions", {}) if structured else data
         self.sessions: dict[str, dict] = sessions if isinstance(sessions, dict) else {}
+        for job_id, entry in list(self.sessions.items()):  # 0.43 and older saved the tags they derived, wrong ones included
+            if isinstance(entry, dict) and (entry.pop("seen", None), entry.pop("prs", None)) != (None, None) and not entry:
+                del self.sessions[job_id]
         library = data.get("library")
         self.library: list[str] = [str(t) for t in library] if isinstance(library, list) else list(DEFAULT_LIBRARY)
         rules = data.get("rules")
@@ -1292,7 +1392,7 @@ HELP_BY_VIEW: dict[str, list[HelpSection]] = {
         ("The selected session", [
             ("enter / →", "open it (a draft in the prompt is kept); a double-click works too"),
             ("ctrl+r", "rename it in its row; typing replaces the old name (kept by the board only)"),
-            ("ctrl+g", "tags: pick, create, rename, delete (ctrl+r / ctrl+x inside)"),
+            ("ctrl+g", "tags: pick, create, rename, delete (ctrl+r / ctrl+x inside); all of a session's own tags are here too, enter hides a wrong one"),
             ("ctrl+t", "pin it to the top (out of Later)"),
             ("ctrl+d", "move it to Later at the bottom, or back"),
             ("ctrl+x", "stop it if working, delete it if idle or finished (asks first: x or ctrl+x again confirms)"),
@@ -1539,7 +1639,6 @@ class Board:
             self.sel = real_id if real_id and any(x.id == real_id for x in self.sessions) else None
 
     def set_sessions(self, sessions: list[Session]) -> None:
-        self._keep_tags(sessions)
         self.sessions = sessions + self.placeholders
         ids = {s.id for s in self.sessions}
         if self.sel and self.sel not in ids:
@@ -1580,24 +1679,6 @@ class Board:
                 out.append((s, info))
         return out
 
-    def _keep_tags(self, sessions: list[Session]) -> None:
-        """A ticket or PR a session once showed stays on it, even after its summary line moves on (remembered in meta)."""
-        changed = False
-        for s in sessions:
-            entry = self.meta.sessions.get(s.id, {})
-            seen = [remembered_tag(str(label), str(kind)) for label, kind in entry.get("seen", []) if kind in TAG_LIMITS]
-            s.auto_tags = merge_tags(seen, s.auto_tags)
-            labels = [[t.label, t.kind] for t in s.auto_tags]
-            if labels and labels != entry.get("seen"):
-                entry = self.meta.sessions[s.id] = {**entry, "seen": labels}
-                changed = True
-            s.prs = tuple(dict.fromkeys([int(n) for n in entry.get("prs", []) if str(n).isdigit()] + list(s.prs)))
-            if s.prs and list(s.prs) != entry.get("prs"):
-                self.meta.sessions[s.id] = {**entry, "prs": list(s.prs)}
-                changed = True
-        if changed:
-            self.meta._save()
-
     def expect_session(self, prompt: str, cwd: str, tags: list[str]) -> None:
         if tags:
             self.pending.append({"prompt": " ".join(prompt.split())[:50], "path": project_of("", cwd)[1], "tags": tags, "at": self.now()})
@@ -1621,12 +1702,28 @@ class Board:
         return self.meta.get(s.id).get("name") or s.name or s.intent[:48] or s.id
 
     def tags_of(self, s: Session) -> list[Tag]:
-        tags = list(s.auto_tags)
+        """Every tag of the session but the hidden ones; its row shows shown_tags() of them."""
+        hidden = self.meta.get(s.id).get("hidden", [])
+        tags = [t for t in s.auto_tags if t.label not in hidden]
         have = {t.label for t in tags}
         for label in self.meta.get(s.id).get("tags", []):
             if label not in have:
                 tags.append(Tag(label, "custom"))
         return tags
+
+    def auto_tags_of(self, target: str) -> list[Tag]:
+        """The tags the board gave the tag picker's target by itself, hidden ones included."""
+        session = next((x for x in self.sessions if x.id == target), None)
+        return session.auto_tags if session else []
+
+    def toggle_auto_tag(self, job_id: str, label: str) -> bool:
+        """Hides a tag the board got wrong, or brings it back."""
+        hidden = self.meta.get(job_id).get("hidden", [])
+        self.meta.update(job_id, hidden=[h for h in hidden if h != label] if label in hidden else [*hidden, label])
+        return label in hidden
+
+    def remote_of(self, path: str) -> Optional[prs.Remote]:
+        return next((s.remote for s in self.sessions if s.project_path == path and s.remote), None)
 
     def pr_tags(self, pr) -> list[Tag]:
         return [Tag(label, "custom") for label in self.meta.get(PR_TAG_ID + pr.key).get("tags", [])]
@@ -1755,13 +1852,17 @@ class Board:
         self.picker = {"text": "", "idx": paths.index(current) if current in paths else 0}
 
     def tagpicker_items(self) -> list[tuple[str, str]]:
-        """('tag', label) for each matching library tag, plus ('create', text) when the filter is new."""
+        """('tag', label) for each matching library tag, ('auto', label) for the other tags the board gave the session,
+        plus ('create', text) when the filter is new."""
         tp = self.tagpicker
         if not tp or tp["rename"] is not None:
             return []
         text = " ".join(tp["text"].split())
         items = [("tag", t) for t in self.meta.library if text.lower() in t.lower()]
-        derived = {t.label.lower() for t in self.target_tags(tp["sid"]) if t.kind != "custom"}
+        have = {t.lower() for t in self.meta.library}
+        auto = [t.label for t in self.auto_tags_of(tp["sid"])]
+        items += [("auto", label) for label in auto if label.lower() not in have and text.lower() in label.lower()]
+        derived = {label.lower() for label in auto}
         if text and not self.meta.find_tag(text) and text.lower() not in derived:
             items.append(("create", text))
         return items
@@ -1797,9 +1898,10 @@ class Board:
             items = self.tagpicker_items()
             if items:
                 kind, label = items[min(tp["idx"], len(items) - 1)]
-                shown = next((t for t in self.target_tags(tp["sid"]) if t.label.lower() == label.lower()), None) if kind == "tag" else None
-                if shown and shown.kind != "custom":
-                    self.msg = f"“{shown.label}” comes from the session itself, so it can't be toggled"
+                auto = next((t for t in self.auto_tags_of(tp["sid"]) if t.label.lower() == label.lower()), None) if kind != "create" else None
+                if auto:
+                    back = self.toggle_auto_tag(tp["sid"], auto.label)
+                    self.msg = f"“{auto.label}” is back" if back else f"hid “{auto.label}” on this session · enter brings it back"
                     return None
                 if kind == "create":
                     label = self.meta.add_tag(label)
@@ -1857,7 +1959,7 @@ class Board:
         if not q:
             return True
         hay = " ".join(
-            [self.name_of(s), s.project, s.branch, s.detail, s.id] + [t.label for t in self.tags_of(s)]
+            [self.name_of(s), s.project, s.branch, s.detail, s.id] + [tag_search_text(t) for t in self.tags_of(s)]
         ).lower()
         return all(part in hay for part in q.split())
 
@@ -2065,16 +2167,15 @@ class Board:
         return (os.path.basename(path.rstrip("/")) or pr.repo.split("/")[-1], path)
 
     def linked_sessions(self, pr, by_ticket: bool = True) -> list[Session]:
-        """Sessions in the PR's project that name the PR, or (by_ticket) carry the ticket in its branch or title."""
+        """Sessions in the PR's project that worked on the PR, or (by_ticket) on the ticket in its branch or title."""
         path = self.pr_project(pr)[1]
-        label = f"PR #{pr.number}"
         ticket = f"Ticket: {pr.ticket}".upper() if by_ticket and getattr(pr, "ticket", "") else ""
 
         def named(s: Session) -> bool:
-            return pr.number in s.prs or any(t.kind == "pr" and t.label == label for t in s.auto_tags)
+            return any(t.kind == "pr" and tag_number(t) == str(pr.number) for t in self.tags_of(s))
 
         def on_ticket(s: Session) -> bool:  # a ticket session opens several PRs and names only some of them
-            return bool(ticket) and any(t.kind == "ticket" and t.label.upper() == ticket for t in s.auto_tags)
+            return bool(ticket) and any(t.kind == "ticket" and t.label.upper() == ticket for t in self.tags_of(s))
 
         return [s for s in self.sessions if path and s.project_path == path and (named(s) or on_ticket(s))]
 
@@ -3125,7 +3226,7 @@ def row_lines(board: Board, s: Session, width: int, selected: bool) -> list[Line
     project_chip: list[Seg] = [("● ", "faint" if later else project_style(s.project)), (s.project, "faint" if later else "dim")]
     right: list[Seg] = project_chip + [("  ", "normal"), (f"{age:>4}", "faint" if later else "dim")]
     prefix: list[Seg] = [("▌" if selected else " ", "accent"), (" ", "normal"), (icon, icon_style), ("  ", "normal")] + pin
-    chips: list[list[Seg]] = [[(f" {t.label} ", "faint" if later else tag_style(t))] for t in board.tags_of(s)]
+    chips: list[list[Seg]] = [[(f" {t.label} ", "faint" if later else tag_style(t))] for t in shown_tags(board.tags_of(s), board.query)]
     if busy:
         chips = [[(f" {busy} ", "chip_warn")]]
     name = board.name_of(s)
@@ -4055,12 +4156,12 @@ def _hint_segs(board: Board) -> list[Seg]:
         hint = f"↑/↓ choose · tab or enter completes · esc clears · {n} project{'s' if n != 1 else ''} · the session starts there"
     elif board.input:
         full = board.prompt_text()
-        previews = [t.label for t in derive_tags(full)] + suggest_tags(full, board.meta)
+        previews = shown_tags(derive_tags(full, remote=board.remote_of(board.start_target()[1])))
+        previews += [Tag(label, tag_kind(label)) for label in suggest_tags(full, board.meta)]
         if previews:
             segs: list[Seg] = [(" ", "normal"), (f"enter start in {board.start_target()[0]} on {model_label(board.model())} · will tag ", "faint")]
-            for label in previews:
-                kind = tag_kind(label)
-                segs += [(f" {label} ", tag_style(Tag(label, kind))), (" ", "normal")]
+            for tag in previews:
+                segs += [(f" {tag.label} ", tag_style(tag)), (" ", "normal")]
             return segs + [("· backspace removes a pasted block" if board.pastes else "· ctrl+x cut", "faint")]
         hint = f"enter start in {board.start_target()[0]} on {model_label(board.model())} · ctrl+x cut to clipboard · ctrl+y copy · ctrl+c clears · esc"
         if board.pastes:
@@ -4197,6 +4298,7 @@ def _overlay_modelpicker(board: Board, lines: list[Line], width: int) -> None:
 def _overlay_tagpicker(board: Board, lines: list[Line], width: int) -> None:
     tp = board.tagpicker
     have = board.target_tags(tp["sid"])
+    auto = {t.label.lower(): t for t in board.auto_tags_of(tp["sid"])}
     items = board.tagpicker_items()
     tp["idx"] = min(tp["idx"], max(0, len(items) - 1))
     if tp["rename"] is not None:
@@ -4215,15 +4317,12 @@ def _overlay_tagpicker(board: Board, lines: list[Line], width: int) -> None:
         else:
             shown = next((t for t in have if t.label.lower() == label.lower()), None)
             row: list[Seg] = [arrow, ("[x] " if shown else "[ ] ", "done" if shown else "faint")]
-            row.append((f" {label} ", tag_style(shown or Tag(label, "custom"))))
-            if shown and shown.kind != "custom":
-                row.append(("  derived", "faint"))
+            row.append((f" {label} ", tag_style(shown or auto.get(label.lower()) or Tag(label, "custom"))))
+            if label.lower() in auto:
+                row.append(("  derived" if shown else "  derived · hidden", "faint"))
             rows.append(row + [(" ", "normal")])
     if not items:
         rows.append([("   no tags yet — type a name to create one ", "faint")])
-    derived = [t.label for t in have if t.kind != "custom"]
-    if derived:
-        rows += [[("", "normal")], [("   derived: ", "faint"), (", ".join(derived), "dim"), (" ", "normal")]]
     name = board.target_name(tp["sid"])
     _paste(lines, _box(rows, width, len(lines) - HEADER_ROWS, f"tags · {fit(name, 40)}"), width)
 
@@ -5819,12 +5918,13 @@ def main_loop(scr, demo: bool) -> None:
 
 
 def demo_sessions(now: float) -> list[Session]:
-    def mk(i, name, state, project, detail, mins, intent="", branch="", tokens=0, age_done=0):
+    def mk(i, name, state, project, detail, mins, intent="", branch="", tokens=0, age_done=0, reported=()):
         path = f"/srv/www/{project}"
+        remote = prs.Remote("gitlab" if project == "mobile-app" else "github", f"acme/{project}")
         return Session(
             id=f"d{i:07d}", name=name, state=state, cwd=path, project=project, project_path=path, branch=branch,
             detail=detail, intent=intent, tokens=tokens, started_at=now - mins * 60,
-            updated_at=now - (age_done or mins) * 60, auto_tags=derive_tags(name, intent, detail, branch),
+            updated_at=now - (age_done or mins) * 60, auto_tags=derive_tags(intent, name, remote, reported, (branch,)), remote=remote,
         )
 
     return [
@@ -5836,7 +5936,8 @@ def demo_sessions(now: float) -> list[Session]:
         mk(4, "listing sync retries", "working", "web-app", "Running the failing job spec in a loop to find the flake", 12, "Fix flaky sync, ticket WEB-5521"),
         mk(5, "onboarding flow plan", "done", "mobile-app", "Draft written: screens, copy and open questions marked [TODO]", 60, age_done=60 * 24 * 3),
         mk(6, "docs site migration", "done", "mobile-app", "Notes on moving the docs to the new generator", 40, age_done=60 * 24 * 13),
-        mk(7, "MR !328 follow-ups", "done", "mobile-app", "Dialog state now lives in the store; the hint closes the popup", 55, "Review MR !328", age_done=60 * 5),
+        mk(7, "MR !328 follow-ups", "done", "mobile-app", "Dialog state now lives in the store; the hint closes the popup", 55, "Review MR !328", age_done=60 * 5,
+           reported=("MR !342", "MR !341", "MR !335")),
         mk(8, "failed deploy dry-run", "failed", "infra-tools", "terraform plan exited 1: backend config missing", 20, age_done=60 * 30),
     ]
 
