@@ -191,6 +191,7 @@ _CHECKS = {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail", "PENDING": "pe
 
 
 TICKET_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b")
+BRANCH_NUMBER_RE = re.compile(r"(?:^|/)(?:worktree-)?(\d{1,6})-(?!\d)")  # as GitLab and GitHub name an issue's branch; not 2026-12-30-notes
 TITLE_TICKET_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]{0,9}-\d+)\s*:")  # "BI-1234: Title"
 REVIEWED = {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"}
 
@@ -224,10 +225,19 @@ def _reviews(node: dict) -> dict[str, str]:
     return out
 
 
+def branch_ticket(head: str) -> str:
+    """The ticket a branch is named after: a Jira key anywhere in it, else the issue number that opens it (764-premium → "#764")."""
+    m = TICKET_RE.search(head)  # capitals only: build-node-22 is no ticket
+    if m:
+        return m.group(1)
+    m = BRANCH_NUMBER_RE.search(head)
+    return f"#{m.group(1)}" if m else ""
+
+
 def ticket_of(head: str, title: str) -> str:
-    """The ticket key in the branch name, else in the title."""
+    """The ticket in the branch name, a Jira key in small letters too, else the key in the title."""
     m = TICKET_RE.search(head.upper()) or TICKET_RE.search(title)
-    return m.group(1) if m else ""
+    return branch_ticket(head) or (m.group(1) if m else "")
 
 
 def title_ticket(title: str) -> str:
@@ -302,6 +312,7 @@ def gitlab_my_pr(mr: dict, detail: dict, approvals: dict) -> MyPr:
     return MyPr(
         provider="gitlab", repo=gitlab_repo_of(mr), number=int(mr["iid"]), title=mr.get("title", ""), url=mr.get("web_url", ""),
         base=mr.get("target_branch", ""), head=mr.get("source_branch", ""), draft=bool(mr.get("draft")),
+        ticket=ticket_of(mr.get("source_branch") or "", mr.get("title") or ""),
         created_at=parse_time(mr.get("created_at")), updated_at=parse_time(mr.get("updated_at")),
         decision="approved" if approved else "none", merge=merge, checks=_GITLAB_CHECKS.get(pipeline.get("status", ""), ""),
         requested=tuple(sorted((r.get("username") or "") for r in (mr.get("reviewers") or []) if r.get("username"))),

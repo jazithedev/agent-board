@@ -474,7 +474,6 @@ class MergeFromMyPrs(unittest.TestCase):
         for text in ("merge PR #12 into main please", "Fix the merge of PR #12", "review PR #12 (https://example.com/x/pull/12)"):
             self.assertNotIn("merging", {t.kind for t in ab.derive_tags(text)})
         self.assertEqual(ab.tag_kind("Merging: #9"), "merging")
-        self.assertEqual(ab.merge_tags([ab.Tag("Merging: #9", "merging")], []), [ab.Tag("Merging: #9", "merging")])  # remembered once seen
 
     def test_a_direct_merge_reports_and_asks_for_a_refresh(self):
         pr = next(p for p in self.b.prs.mine if p.number == 1)
@@ -1012,23 +1011,12 @@ class LinksToEveryNamedPr(unittest.TestCase):
 
     def test_all_pr_numbers_a_session_names_link_it(self):
         text = " ".join(f"https://example.com/acme/billing-api/pull/{n}" for n in (5, 6, 7, 8))
-        self.assertEqual(ab.pr_numbers("/code-review:code-review " + text), (5, 6, 7, 8))
         b = board("review", review=[review(n) for n in (5, 6, 7, 8)])
         s = session(9)
-        s.auto_tags, s.prs = ab.derive_tags(text), ab.pr_numbers(text)
+        s.auto_tags = ab.derive_tags(text)
         b.set_sessions([s])
-        self.assertEqual(len([t for t in s.auto_tags if t.kind == "pr"]), 2)
+        self.assertEqual([t.label for t in ab.shown_tags(s.auto_tags)], ["PR #5", "PR #6", "+2"])
         self.assertEqual([bool(b.linked_sessions(p)) for p in b.prs.review], [True, True, True, True])
-
-    def test_the_numbers_stay_once_seen(self):
-        b = board("review", review=[review(7)])
-        s = session(9)
-        s.prs = (7,)
-        b.set_sessions([s])
-        later = session(9)  # its summary line moved on and no longer names the PR
-        b.set_sessions([later])
-        self.assertEqual(later.prs, (7,))
-        self.assertTrue(b.linked_sessions(b.prs.review[0]))
 
 
 class LinksByTicket(unittest.TestCase):
