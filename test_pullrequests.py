@@ -64,7 +64,7 @@ class Classification(unittest.TestCase):
 
     def test_an_approval_shows_when_something_else_needs_you(self):
         self.assertIn("approved", mine(decision="approved", checks="fail").notes)  # Needs attention hides the approval otherwise
-        self.assertNotIn("approved", mine(decision="approved").notes)  # Ready to merge already says so
+        self.assertNotIn("approved", mine(decision="approved").notes)  # the Approved section already says so
         self.assertNotIn("approved", mine(checks="fail").notes)
 
 

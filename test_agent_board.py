@@ -656,7 +656,7 @@ class IdleSessions(unittest.TestCase):
     def test_idle_gets_its_own_group_between_working_and_completed(self):
         b = board([make(1, "working", "busy one"), make(2, "working", "quiet one", idle=True), make(3, "done", "old one")])
         self.assertEqual([g[0] for g in b.groups()], ["Working", "Idle", "Completed"])
-        self.assertEqual(b.counts(), {"awaiting": 0, "working": 1, "idle": 1, "done": 1})
+        self.assertEqual(b.counts(), {"awaiting": 0, "merge": 0, "pr": 0, "working": 1, "idle": 1, "done": 1})
 
     def test_the_sessions_numbers_are_awaiting_working_idle_done(self):
         b = board([make(1, "working", "a"), make(2, "working", "b", idle=True)])

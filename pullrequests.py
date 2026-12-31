@@ -118,6 +118,13 @@ class MyPr:
         return flags
 
     @property
+    def mergeable(self) -> bool:
+        """Whether nothing but the merge is left once you reviewed it yourself: a draft, or one its reviewers approved, that is not broken.
+        Open threads do not count: your own review leaves them."""
+        broken = self.merge == "conflict" or (self.checks == "fail" and not self.checks_stale) or self.decision == "changes"
+        return not broken and (self.draft or self.decision == "approved")
+
+    @property
     def group(self) -> str:
         if self.draft:  # a draft is not asking for review or a merge yet, whatever else is true of it
             return "draft"

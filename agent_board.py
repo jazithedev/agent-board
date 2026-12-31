@@ -37,13 +37,13 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.44.0"
+__version__ = "0.45.0"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -183,9 +183,23 @@ def shown_tags(tags: list[Tag], query: str = "") -> list[Tag]:
 WORKING = {"working", "running", "busy"}
 AWAITING = {"waiting", "awaiting", "needs_input", "needs-input", "blocked", "input"}
 FAILED = {"failed", "error", "crashed"}
-GROUP_ORDER = ["awaiting", "working", "idle", "done"]
-GROUP_TITLE = {"awaiting": "Awaiting input", "working": "Working", "idle": "Idle", "done": "Completed"}
+GROUP_ORDER = ["awaiting", "merge", "pr", "working", "idle", "done"]  # Session.group knows four; Board.categories() adds merge and pr
+GROUP_TITLE = {
+    "awaiting": "Awaiting input", "merge": "Ready to merge", "pr": "Ready for pull request", "working": "Working", "idle": "Idle", "done": "Completed",
+}
+GROUP_NOTE = {
+    "merge": "reviewed drafts and approved pull requests",
+    "pr": "commits without a pull request, or one you have not reviewed yet",
+    "idle": "finished its turn · still open, waiting for you",
+}
 LATER_TITLE = "Later"
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """Commits of yours on a session's branch that are not in the default branch yet."""
+    branch: str
+    pushed: bool
 
 
 @dataclass
@@ -207,6 +221,9 @@ class Session:
     remote: Optional[prs.Remote] = None  # the project's repository on GitHub or GitLab
     idle: bool = False  # alive and finished its turn, though its last written state still says "working"
     waiting_on: list[str] = field(default_factory=list)  # background tasks it is waiting on after its turn ended
+    branches: dict[str, float] = field(default_factory=dict)  # its branches, newest first, and when each was first seen (0 = unknown)
+    skills: dict[str, float] = field(default_factory=dict)  # the skills it ran and when each last ran
+    delivered: Optional[Delivery] = None
 
     @property
     def group(self) -> str:
@@ -314,37 +331,109 @@ class RemoteLookup:
 REMOTES = RemoteLookup()
 
 
+class DeliveryLookup:
+    """Whether a session's newest branch holds commits of yours that still have to land, asked of git when the session moved
+    (and again after a few minutes, for a merge made elsewhere)."""
+
+    TTL = 300
+    NOT_ITS_OWN = {"HEAD", "main", "master"}  # HEAD: a worktree without a branch
+
+    def __init__(self, run: Callable = subprocess.run, now: Callable[[], float] = time.time):
+        self.run, self.now = run, now
+        self.cache: dict[tuple[str, str], tuple[Optional[Delivery], float, float]] = {}
+        self.emails: dict[str, str] = {}
+
+    def __call__(self, path: str, branches: Iterable[str], updated_at: float) -> Optional[Delivery]:
+        branch = next((b for b in branches if b and b not in self.NOT_ITS_OWN), "")
+        if not path or not branch:
+            return None
+        hit = self.cache.get((path, branch))
+        if not hit or hit[1] != updated_at or self.now() - hit[2] >= self.TTL:
+            hit = self.cache[(path, branch)] = (self._look(path, branch), updated_at, self.now())
+        return hit[0]
+
+    def _git(self, path: str, *args: str) -> Optional[str]:
+        try:
+            proc = self.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    def _look(self, path: str, branch: str) -> Optional[Delivery]:
+        track = self._git(path, "for-each-ref", "--format=%(refname) %(upstream:track)", f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+        refs = dict(line.partition(" ")[::2] for line in (track or "").splitlines())
+        ref = f"refs/heads/{branch}"
+        if ref not in refs or refs[ref] == "[gone]":  # deleted here, or on the remote after its merge
+            return None
+        base = next((b for b in ("origin/HEAD", "origin/main", "origin/master") if self._git(path, "rev-parse", "--verify", "-q", b)), None)
+        if path not in self.emails:
+            self.emails[path] = self._git(path, "config", "user.email") or ""
+        authors = self._git(path, "log", "--no-merges", "--format=%ae", f"{base}..{ref}") if base else None
+        if not authors or self.emails[path] not in authors.splitlines():  # nothing new, or a colleague's branch checked out for a review
+            return None
+        files = (self._git(path, "diff", "--name-only", "-z", f"{base}...{ref}") or "").split("\0")
+        files = [f":(top,literal){f}" for f in files if f]
+        if not files or self._git(path, "diff", "--quiet", base, ref, "--", *files) is not None:  # squash-merged: the default branch has the same files
+            return None
+        return Delivery(branch, f"refs/remotes/origin/{branch}" in refs)
+
+
+DELIVERIES = DeliveryLookup()
+
+
 @dataclass(frozen=True)
 class History:
     """What a session's own files say it did, newest first."""
     prs: tuple[str, ...] = ()  # labels of the pull requests its turn reports name
     branches: tuple[str, ...] = ()  # branches its worktrees had checked out, deleted ones included
+    branch_started: dict[str, float] = field(default_factory=dict)  # when each branch was first seen
+    skills: dict[str, float] = field(default_factory=dict)  # the skills it ran, by Claude or typed as /skill, and when each last ran
+
+
+Named = tuple[str, str]  # what a line names: ("pr" | "branch" | "skill", its name)
+TYPED_SKILL_RE = re.compile(r"\A\s*(?:<command-message>[^<]*</command-message>\s*)?<command-name>/?([^<\s]+)</command-name>")  # at the start only: else it is quoted
 
 
 class HistoryLookup:
     """Reads a session's turn reports (timeline.jsonl) and transcript. Each look reads only the lines added since the last one."""
 
     def __init__(self) -> None:
-        self.files: dict[tuple, tuple[int, dict[str, None]]] = {}  # (path, remote) -> how far it was read, what it named (oldest first)
+        self.files: dict[tuple, tuple[int, dict[Named, tuple[float, float]]]] = {}  # (path, remote) -> how far it was read, what it named (oldest first) with its first and last time
         self.lock = threading.Lock()  # the refresh thread and an action may look at the same time
 
     def __call__(self, timeline: Path, transcript: str, remote: Optional[prs.Remote]) -> History:
         with self.lock:
-            return History(self._read(str(timeline), remote, self._reported), self._read(transcript, None, self._branch) if transcript else ())
+            reported = self._read(str(timeline), remote, self._reported)
+            did = self._read(transcript, None, self._did) if transcript else []
+        branches = {name: first for (kind, name), (first, _) in did if kind == "branch"}
+        skills = {name: last for (kind, name), (_, last) in did if kind == "skill"}
+        return History(tuple(name for (_, name), _ in reported), tuple(branches), branches, skills)
 
     @staticmethod
-    def _reported(line: bytes, remote: Optional[prs.Remote]) -> list[str]:
+    def _reported(line: bytes, remote: Optional[prs.Remote]) -> tuple[list[Named], float]:
         entry = json.loads(line)
-        return pr_labels(f"{entry.get('text') or ''}\n{entry.get('detail') or ''}", remote)
+        return [("pr", label) for label in pr_labels(f"{entry.get('text') or ''}\n{entry.get('detail') or ''}", remote)], 0.0
 
     @staticmethod
-    def _branch(line: bytes, _: None) -> list[str]:
-        if WORKTREE_MARK.encode() not in line or b'"gitBranch"' not in line:  # most lines: not worth parsing
-            return []
+    def _did(line: bytes, _: None) -> tuple[list[Named], float]:
+        in_worktree = WORKTREE_MARK.encode() in line and b'"gitBranch"' in line
+        if not in_worktree and b'"Skill"' not in line and b"<command-name>" not in line:  # most lines: not worth parsing
+            return [], 0.0
         entry = json.loads(line)
-        return [entry["gitBranch"]] if entry.get("gitBranch") and worktree_folder(str(entry.get("cwd") or "")) else []
+        named: list[Named] = []
+        if entry.get("gitBranch") and worktree_folder(str(entry.get("cwd") or "")):
+            named.append(("branch", entry["gitBranch"]))
+        content = (entry.get("message") or {}).get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else [b for b in content or [] if isinstance(b, dict)]
+        for block in blocks:
+            if entry.get("type") == "assistant" and block.get("type") == "tool_use" and block.get("name") == "Skill":
+                named.append(("skill", str((block.get("input") or {}).get("skill") or "").lstrip("/")))
+            elif entry.get("type") == "user" and block.get("type") == "text":
+                typed = TYPED_SKILL_RE.match(str(block.get("text") or ""))
+                named += [("skill", typed.group(1))] if typed else []
+        return named, parse_iso(entry.get("timestamp"))
 
-    def _read(self, path: str, remote: Optional[prs.Remote], names: Callable) -> tuple[str, ...]:
+    def _read(self, path: str, remote: Optional[prs.Remote], names: Callable) -> list[tuple[Named, tuple[float, float]]]:
         done, found = self.files.get((path, remote), (0, {}))
         try:
             with open(path, "rb") as f:
@@ -356,16 +445,16 @@ class HistoryLookup:
                         break
                     done += len(line)
                     try:
-                        named = names(line, remote)
+                        named, at = names(line, remote)
                     except (ValueError, AttributeError):
                         continue
                     for name in named:
-                        found.pop(name, None)  # named again: now the newest
-                        found[name] = None
+                        first, last = found.pop(name, (at, at))  # named again: now the newest
+                        found[name] = (first or at, max(last, at))
         except OSError:
             pass
         self.files[(path, remote)] = (done, found)
-        return tuple(reversed(found))
+        return list(reversed(found.items()))
 
 
 HISTORY = HistoryLookup()
@@ -408,6 +497,8 @@ def build_session(row: dict, state: dict, live_branch: str = "", remote: Optiona
         remote=remote,
         idle=idle,
         waiting_on=background_tasks(state, in_flight) if turn_ended and still_busy else [],
+        branches={b: history.branch_started.get(b, 0.0) for b in (live_branch, *history.branches, branch) if b},
+        skills=history.skills,
     )
 
 
@@ -452,7 +543,10 @@ def _load_session(row: dict, jobs_dir: Path, remotes: Callable[[str], Optional[p
     state = read_state(jobs_dir, job_id)
     remote = remotes(project_of(str(state.get("originCwd") or ""), cwd or str(state.get("cwd") or ""), str(state.get("worktreePath") or ""))[1])
     history = HISTORY(jobs_dir / job_id / "timeline.jsonl", str(state.get("linkScanPath") or ""), remote)
-    return build_session(row, state, BRANCHES(cwd), remote, history)
+    session = build_session(row, state, BRANCHES(cwd), remote, history)
+    if remote and session.group != "working":  # a pull request needs a remote, and a working session is not done with its commits
+        session.delivered = DELIVERIES(session.project_path, session.branches, session.updated_at)
+    return session
 
 
 # ───────────────────────────── metadata (renames, tags, pins) ─────────────────────────────
@@ -482,6 +576,7 @@ DEFAULT_PR_REFRESH = 15
 REVIEW_AGE_CHOICES = [0, 7, 14, 30, 60, 90, 180, 365]  # the review queue hides PRs opened longer ago than this many days; 0 = keep all
 DEFAULT_REVIEW_AGE = 30
 DEFAULT_REVIEW_COMMAND = "/code-review:code-review {urls}"
+DEFAULT_SELF_REVIEW_SKILLS = "code-review:code-review"  # running one of these on your own pull request makes it ready to merge
 CONFLICT_PROMPT = (
     "Resolve the merge conflicts in {kind} {ref} ({url}): branch `{head}` against its base `{base}`. "
     "Work in a new git worktree so the main checkout stays untouched. Fetch origin, check out `{head}`, merge `origin/{base}` into it "
@@ -529,7 +624,7 @@ VIEW_LABEL = {"status": "by status", "project": "by project", "review": "review 
 TABS = (("sessions", "Sessions"), ("review", "Review queue"), ("mine", "My PRs"), ("mentions", "Mentions"))  # the title row's tabs; Sessions is grouped by status or project
 SETTINGS_GROUPS = [  # ctrl+s, grouped by what they act on: (heading, [(field, label under the heading, full name)])
     ("Pull requests", [("pr_projects", "Projects", "PR projects"), ("refresh", "Refresh", "PR refresh"), ("drafts", "Include drafts", "Include drafts"),
-                       ("autofix", "Auto fix conflicts", "Auto fix conflicts")]),
+                       ("autofix", "Auto fix conflicts", "Auto fix conflicts"), ("self_review", "Own review skills", "Own review skills")]),
     ("Review queue", [("age", "Age limit", "Review queue age"), ("team_reviews", "Team reviews", "Team reviews"), ("rereview", "Auto re-review", "Auto re-review"),
                       ("review_cmd", "Review command", "Review command"), ("review_cmd_gl", "GitLab prompt", "GitLab review prompt")]),
     ("Mentions", [("atl_site", "Atlassian site", "Atlassian site"), ("atl_email", "E-mail", "Atlassian e-mail"), ("atl_token", "API token", "Atlassian API token"),
@@ -544,7 +639,7 @@ SETTINGS_VALUE_WIDTH = 32  # choices and toggles pad to this, so their notes lin
 GROUPINGS = ("status", "project")
 REVIEW_GROUPINGS = ("project", "ticket")  # ticket: the key before the colon in the PR title
 NO_TICKET = "No ticket"
-MINE_GROUPS = [("attention", "Needs attention"), ("ready", "Ready to merge"), ("waiting", "Waiting"), ("draft", "Draft")]
+MINE_GROUPS = [("attention", "Needs attention"), ("ready", "Approved"), ("waiting", "Waiting"), ("draft", "Draft")]
 DEFAULT_LIBRARY = ["Bug", "Feature", "Docs", "Plan", "Tests", "Code Review", "Pull Request", "Ready for QA", "Urgent", "Blocked"]
 PR_TAG_ID = "pr:"  # a pull request's tags sit in meta under "pr:<its key>", beside the sessions', so tag renames and deletes reach them too
 DEFAULT_RULES = [
@@ -1373,7 +1468,7 @@ class Effect:
 
 HELP_COMMON = ("Tabs and settings", [
     ("alt+← / alt+→", "the tab to the left / right: Sessions, Review queue, My PRs, Mentions (a click on a tab works too)"),
-    ("(numbers)", "after a tab, in order. Sessions: awaiting · working · idle · done (not counting Later). Review queue: to review. My PRs: conflicts + CI failing · changes + threads · ready to merge. Mentions: waiting on you. A zero is not shown. Red broken, yellow waits on you, green good, orange working, gray idle"),
+    ("(numbers)", "after a tab, in order. Sessions: awaiting · ready to merge · ready for pull request · working · idle · done (not counting Later). Review queue: to review. My PRs: conflicts + CI failing · changes + threads · approved. Mentions: waiting on you. A zero is not shown. Red broken, yellow waits on you, green good, orange working, gray idle; in Sessions bright green is ready to merge and red-orange is ready for a pull request"),
     ("ctrl+l", "refresh pull requests now"),
     ("ctrl+s", "settings: PR refresh, PR projects, drafts, review queue age, auto re-review, review command, team reviews, Atlassian login, dictation, update on start"),
 ])
@@ -1388,6 +1483,7 @@ HELP_BY_VIEW: dict[str, list[HelpSection]] = {
             ("alt+1 … alt+6", "open the Nth visible session"),
             ("ctrl+f", "find a session"),
             ("ctrl+b", "group the sessions by status or by project (remembered)"),
+            ("(ready to …)", "merge: your review skill checked the draft, or reviewers approved it. Pull request: that review or the PR is missing"),
         ]),
         ("The selected session", [
             ("enter / →", "open it (a draft in the prompt is kept); a double-click works too"),
@@ -1964,13 +2060,58 @@ class Board:
         return all(part in hay for part in q.split())
 
     def groups(self) -> list[tuple[str, str, list[Session]]]:
-        matching = [s for s in self.sessions if self.matches(s)]
+        category = self.categories()
+        matching = [s for s in self.sessions if s.id in category and self.matches(s)]  # the loader may have brought a new one since
         visible = [s for s in matching if not self.later(s)]
-        parked = sorted((s for s in matching if self.later(s)), key=lambda s: (GROUP_ORDER.index(s.group), -s.updated_at))
+        parked = sorted((s for s in matching if self.later(s)), key=lambda s: (GROUP_ORDER.index(category[s.id]), -s.updated_at))
         tail = [(LATER_TITLE, "parked · ctrl+d brings one back", parked)] if parked else []  # the same place in either grouping
-        return self._now_groups(visible) + tail
+        return self._now_groups(visible, category) + tail
 
-    def _now_groups(self, visible: list[Session]) -> list[tuple[str, str, list[Session]]]:
+    def self_review_skills(self) -> set[str]:
+        """The skills that count as your own code review, as set in ctrl+s."""
+        return {w.lstrip("/") for w in re.split(r"[,\s]+", self.setting_text("self_review")) if w.strip("/")}
+
+    def categories(self) -> dict[str, str]:
+        """The category of every session, one of GROUP_ORDER: its own group, unless its commits or its open pull requests are waiting for you.
+        A question of the session does not keep it out: its row still shows the ◆."""
+        data, skills = self.prs, self.self_review_skills()
+        sessions = list(self.sessions)
+        by_repo: dict[str, list[prs.MyPr]] = {}
+        for p in data.mine if data else []:
+            by_repo.setdefault(p.repo_key, []).append(p)
+        own: dict[str, list[prs.MyPr]] = {}
+        reviewed: set[str] = set()  # by any session: a review is about the pull request, whoever ran it
+        for s in sessions:
+            candidates = by_repo.get(s.remote.key, []) if s.remote else []
+            if not candidates:
+                continue
+            numbers = {tag_number(t) for t in self.tags_of(s) if t.kind == "pr"}
+            hidden = {tag_number(Tag(label, "pr")) for label in self.meta.get(s.id).get("hidden", []) if tag_kind(label) == "pr"}
+            own[s.id] = [p for p in candidates if str(p.number) in numbers or (p.head in s.branches and str(p.number) not in hidden)]
+            at = max((when for skill, when in s.skills.items() if skill in skills), default=0.0)
+            reviewed |= {p.key for p in own[s.id] if at and (s.branches.get(p.head) or p.created_at) <= at}  # a branch started later was not in it
+        return {s.id: self._category(s, own.get(s.id, []), reviewed) for s in sessions}
+
+    def _category(self, s: Session, own: list[prs.MyPr], reviewed: set[str]) -> str:
+        if s.group == "working":
+            return "working"
+        if self._without_pr(s, own) or any(p.key not in reviewed and p.decision != "approved" for p in own):
+            return "pr"
+        if own and all(p.mergeable for p in own):
+            return "merge"
+        return s.group
+
+    def _without_pr(self, s: Session, own: list[prs.MyPr]) -> bool:
+        """Whether its commits have no pull request yet. A pushed branch can have one the board does not know: not loaded, or merged since."""
+        if not s.delivered or any(p.head == s.delivered.branch for p in own):
+            return False
+        if not s.delivered.pushed:
+            return True
+        source = {"github": "GitHub", "gitlab": "GitLab"}[s.remote.provider] if s.remote else ""
+        known = self.prs and s.remote and s.remote.key in self.prs.repos and not any(e.startswith(source) for e in self.prs.errors)
+        return bool(known) and not any(t.kind == "pr" for t in s.auto_tags)
+
+    def _now_groups(self, visible: list[Session], category: dict[str, str]) -> list[tuple[str, str, list[Session]]]:
 
         def order(s: Session):
             return (not self.pinned(s), -s.updated_at)
@@ -1981,15 +2122,15 @@ class Board:
                 by_project.setdefault(s.project_path, []).append(s)
             result = []
             for path, items in by_project.items():
-                items.sort(key=lambda s: (GROUP_ORDER.index(s.group) if not self.pinned(s) else -1, -s.updated_at))
+                items.sort(key=lambda s: (GROUP_ORDER.index(category[s.id]) if not self.pinned(s) else -1, -s.updated_at))
                 result.append((items[0].project, path, items))
             result.sort(key=lambda g: -max(s.updated_at for s in g[2]))
             return result
         result = []
         for key in GROUP_ORDER:
-            items = sorted((s for s in visible if s.group == key), key=order)
+            items = sorted((s for s in visible if category[s.id] == key), key=order)
             if items:
-                result.append((GROUP_TITLE[key], "finished its turn · still open, waiting for you" if key == "idle" else "", items))
+                result.append((GROUP_TITLE[key], GROUP_NOTE.get(key, ""), items))
         return result
 
     def flat(self) -> list[Session]:
@@ -1997,9 +2138,10 @@ class Board:
 
     def counts(self) -> dict[str, int]:
         c = {k: 0 for k in GROUP_ORDER}
+        category = self.categories()
         for s in self.sessions:
-            if not self.later(s):  # the numbers are about the work in front of you
-                c[s.group] += 1
+            if not self.later(s) and s.id in category:  # the numbers are about the work in front of you
+                c[category[s.id]] += 1
         return c
 
     # ── slash commands ──
@@ -2533,6 +2675,8 @@ class Board:
             return s.get("reply_folders", "")
         if name == "reply_cmd":
             return s.get("reply_command", DEFAULT_REPLY_PROMPT)
+        if name == "self_review":
+            return s.get("self_review_skills", DEFAULT_SELF_REVIEW_SKILLS)
         if name == "review_cmd":
             return s.get("review_command", DEFAULT_REVIEW_COMMAND)
         if name == "review_cmd_gl":
@@ -2555,6 +2699,8 @@ class Board:
             self.meta.set_setting("reply_folders", text or None)
         elif name == "reply_cmd":
             self.meta.set_setting("reply_command", None if text in ("", DEFAULT_REPLY_PROMPT) else text)
+        elif name == "self_review":
+            self.meta.set_setting("self_review_skills", None if text in ("", DEFAULT_SELF_REVIEW_SKILLS) else text)
         elif name == "review_cmd":
             self.meta.set_setting("review_command", None if text in ("", DEFAULT_REVIEW_COMMAND) else text)
         elif name == "review_cmd_gl":
@@ -3459,7 +3605,7 @@ def tab_numbers(board: Board, tab: str) -> list[tuple[int, str]]:
     No words, so the order is fixed (see the README); a zero is left out, and [] hides the brackets when nothing is left or nothing is loaded yet."""
     if tab == "sessions":
         c = board.counts()
-        nums = [(c["awaiting"], "wait"), (c["working"], "work"), (c["idle"], "dim"), (c["done"], "done")]
+        nums = [(c["awaiting"], "wait"), (c["merge"], "ready"), (c["pr"], "accent"), (c["working"], "work"), (c["idle"], "dim"), (c["done"], "done")]
     elif tab == "review":
         nums = [(board.pr_counts()["review"], "wait")] if board.prs is not None else []
     elif tab == "mine":
@@ -3566,6 +3712,8 @@ def _setting_value(board: Board, name: str, width: int) -> tuple[list[Seg], str]
         token = board.atl.token
         return [(f"set (…{token[-4:]})" if token else "not set (enter to add; create one at id.atlassian.com)", "dim" if token else "faint")], ""
     text = board.setting_text(name)
+    if name == "self_review":
+        return [(fit(text, SETTINGS_VALUE_WIDTH), "dim")], "a pull request one of these reviewed is ready to merge"
     if name == "reply_folders" and not text:
         return [(fit("not set (enter to add: BI=/srv/www/tools, FP=… a Jira project key and its folder)", max(10, width - 32)), "faint")], ""
     return [(fit(text, max(10, width - 32)) if text else "not set (enter to add)", "dim" if text else "faint")], ""
@@ -4743,7 +4891,7 @@ def _theme() -> dict[str, tuple[int, int, int]]:
         "strip_bold": (255, -1, b),
         "rule": (238, -1, d), "accent": (209, -1, b), "head": (252, -1, b), "key": (215, -1, b),
         "name": (255, -1, b), "name_sel": (231, -1, b), "edit": (231, 24, b), "edit_sel": (24, 231, b), "tab_on": (231, 24, b), "tab": (246, -1, d),
-        "work": (215, -1, b), "wait": (221, -1, b), "done": (108, -1, d), "fail": (203, -1, b), "warn": (221, -1, b),
+        "work": (215, -1, b), "wait": (221, -1, b), "done": (108, -1, d), "ready": (114, -1, b), "fail": (203, -1, b), "warn": (221, -1, b),
         "tag_review": (16, 183, d), "tag_merging": (16, 216, d), "tag_ticket": (16, 117, d), "tag_pr": (16, 151, d), "tag_custom": (252, 238, d),
         "tag_adr": (16, 180, d), "tag_dr": (16, 224, d),
     }
@@ -5918,13 +6066,13 @@ def main_loop(scr, demo: bool) -> None:
 
 
 def demo_sessions(now: float) -> list[Session]:
-    def mk(i, name, state, project, detail, mins, intent="", branch="", tokens=0, age_done=0, reported=()):
+    def mk(i, name, state, project, detail, mins, intent="", branch="", tokens=0, age_done=0, reported=(), **kw):
         path = f"/srv/www/{project}"
         remote = prs.Remote("gitlab" if project == "mobile-app" else "github", f"acme/{project}")
         return Session(
             id=f"d{i:07d}", name=name, state=state, cwd=path, project=project, project_path=path, branch=branch,
             detail=detail, intent=intent, tokens=tokens, started_at=now - mins * 60,
-            updated_at=now - (age_done or mins) * 60, auto_tags=derive_tags(intent, name, remote, reported, (branch,)), remote=remote,
+            updated_at=now - (age_done or mins) * 60, auto_tags=derive_tags(intent, name, remote, reported, (branch,)), remote=remote, **kw,
         )
 
     return [
@@ -5938,6 +6086,10 @@ def demo_sessions(now: float) -> list[Session]:
         mk(6, "docs site migration", "done", "mobile-app", "Notes on moving the docs to the new generator", 40, age_done=60 * 24 * 13),
         mk(7, "MR !328 follow-ups", "done", "mobile-app", "Dialog state now lives in the store; the hint closes the popup", 55, "Review MR !328", age_done=60 * 5,
            reported=("MR !342", "MR !341", "MR !335")),
+        mk(9, "invoice PDF layout", "awaiting", "billing-api", "Reviewed and fixed; shall I publish PR #234?", 50, age_done=20, reported=("PR #234",),
+           skills={DEFAULT_SELF_REVIEW_SKILLS: now - 30 * 60}),
+        mk(10, "rate limit headers", "done", "web-app", "Committed on a branch; no pull request yet", 45, "Add rate limit headers, ticket WEB-5530", age_done=35,
+           delivered=Delivery("WEB-5530-rate-limits", False)),
         mk(8, "failed deploy dry-run", "failed", "infra-tools", "terraform plan exited 1: backend config missing", 20, age_done=60 * 30),
     ]
 

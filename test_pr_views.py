@@ -275,13 +275,13 @@ class MyPullRequests(unittest.TestCase):
         ])
 
     def test_groups_in_order_attention_ready_waiting_draft(self):
-        self.assertEqual([(g[0], len(g[2])) for g in self.b.pr_groups()], [("Needs attention", 2), ("Ready to merge", 1), ("Waiting", 1), ("Draft", 1)])
+        self.assertEqual([(g[0], len(g[2])) for g in self.b.pr_groups()], [("Needs attention", 2), ("Approved", 1), ("Waiting", 1), ("Draft", 1)])
 
     def test_the_draft_section_is_at_the_very_bottom(self):
         text = [ab.plain(l) for l in ab.compose(self.b, 120, 30)[0]]
         heading = next(i for i, l in enumerate(text) if l.strip().startswith("Draft"))
         self.assertTrue(any("Mine 4" in l for l in text[heading:]))
-        self.assertFalse(any(l.strip().startswith(("Needs attention", "Ready to merge", "Waiting")) for l in text[heading:]))
+        self.assertFalse(any(l.strip().startswith(("Needs attention", "Approved", "Waiting")) for l in text[heading:]))
 
     def test_a_draft_with_conflicts_counts_neither_as_needing_you_nor_ready(self):
         b = board("mine", mine=[mine(8, draft=True, merge="conflict"), mine(9, draft=True, decision="approved")])
@@ -607,7 +607,7 @@ class Settings(unittest.TestCase):
         self.assertNotIn("review_command", self.b.meta.settings)
 
     def test_there_are_no_review_team_fields(self):
-        self.assertEqual([n for n, _ in self.b.settings_fields()], ["pr_projects", "refresh", "drafts", "autofix", "age", "team_reviews", "rereview", "review_cmd", "review_cmd_gl",
+        self.assertEqual([n for n, _ in self.b.settings_fields()], ["pr_projects", "refresh", "drafts", "autofix", "self_review", "age", "team_reviews", "rereview", "review_cmd", "review_cmd_gl",
                                                                        "atl_site", "atl_email", "atl_token", "mention_refresh", "first_load", "reply_folders", "reply_cmd",
                                                                        "dictate_record", "dictate_cmd", "dictate_lang", "update_on_start"])
 

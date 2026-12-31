@@ -21,3 +21,26 @@ _Avoid_: Issue, work item, task
 
 **Pull Request**:
 A proposed change in the session's own repository, on GitHub or GitLab. One in another repository earns no **Tag**.
+
+**Category**:
+The one heading a session is listed under, saying what it needs next.
+_Avoid_: Group, status, section
+
+**Draft**:
+A **Pull Request** that is not published: it asks nobody for a review yet.
+_Avoid_: Unpublished, WIP
+
+**Self-reviewed**:
+How a **Pull Request** stands once a session ran the user's code review skill on it. Commits made after that review do not undo it.
+_Avoid_: Checked, reviewed
+
+**Approved**:
+How a **Pull Request** stands once its reviewers said yes. Being **Self-reviewed** does not make it **Approved**.
+_Avoid_: Ready to merge
+
+**Ready for pull request**:
+The **Category** of a session that delivered commits and still needs its **Pull Request** opened or **Self-reviewed**.
+
+**Ready to merge**:
+The **Category** of a session whose **Draft** is **Self-reviewed**.
+_Avoid_: Approved

@@ -63,7 +63,7 @@ class Later(unittest.TestCase):
 
     def test_the_tab_numbers_leave_later_sessions_out(self):
         self.park("id2")
-        self.assertEqual(self.b.counts(), {"awaiting": 0, "working": 1, "idle": 0, "done": 1})
+        self.assertEqual(self.b.counts(), {"awaiting": 0, "merge": 0, "pr": 0, "working": 1, "idle": 0, "done": 1})
 
     def test_pinned_or_later_never_both(self):
         self.b.sel = "id3"
