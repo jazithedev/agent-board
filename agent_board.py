@@ -43,7 +43,7 @@ import atlassian as atl
 import pullrequests as prs
 import slash
 
-__version__ = "0.45.0"
+__version__ = "0.45.1"
 
 CLAUDE = os.environ.get("AGENT_BOARD_CLAUDE", "claude")
 JOBS_DIR = Path(os.environ.get("AGENT_BOARD_JOBS_DIR", Path.home() / ".claude" / "jobs"))
@@ -3165,6 +3165,8 @@ class Board:
         """Why m will not merge this PR, or "" when it can go ahead."""
         if pr.key in self.pr_busy_keys:
             return f"{pr_ref(pr)} is {self.pr_busy_keys[pr.key]}"
+        if self.prs and self.prs.remembered:  # its checks and conflicts are those of the last run
+            return f"{pr_ref(pr)}: pull requests are still loading, try again in a moment"
         if pr.draft:
             return f"{pr_ref(pr)} is a draft: mark it ready for review first"
         if pr.merge == "conflict":
@@ -5206,9 +5208,11 @@ class PrLoader(threading.Thread):
     """Refreshes pull requests on the configured interval, or when asked; the interval is read every second
     so changing it in the settings takes effect at once."""
 
-    def __init__(self, board: Board, run=subprocess.run):
+    def __init__(self, board: Board, run=subprocess.run, cache_path: Optional[Path] = None):
         super().__init__(daemon=True)
-        self.board, self.run_ = board, run
+        self.board, self.run_, self.cache_path = board, run, cache_path
+        if cache_path and board.prs is None:  # many pull requests take half a minute to load: show the last ones until then
+            board.prs = prs.PrData.load(cache_path)
         self.stop = threading.Event()
         self.remotes: dict[str, Optional[prs.Remote]] = {}
 
@@ -5230,6 +5234,8 @@ class PrLoader(threading.Thread):
         board.pr_busy = True
         try:
             board.prs = board.without_approved(prs.fetch_all(self.projects(), dict(board.meta.settings), self.run_, time.time()))
+            if self.cache_path:
+                board.prs.save(self.cache_path)
             outcome = self.outcome(board)
             for pr in board.collectives_to_approve():  # a collective PR only gathers reviewed ones: approve it without asking
                 board.auto_tried.add(pr.key)
@@ -5999,7 +6005,7 @@ def main_loop(scr, demo: bool) -> None:
         board.atl = atl.Config()
         UsageLoader(board, UsageScanner()).start()
         LimitsLoader(board).start()
-        PrLoader(board).start()
+        PrLoader(board, cache_path=prs.CACHE_PATH).start()
         DiskLoader(board).start()
         MentionLoader(board).start()
     try:

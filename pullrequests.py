@@ -7,10 +7,11 @@ Every call is read-only. All process access goes through one injectable `run`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -19,6 +20,7 @@ Runner = Callable[..., subprocess.CompletedProcess]
 
 GITLAB_HOST = "gitlab.com"
 SOURCES = ("github", "gitlab")
+CACHE_PATH = Path(os.environ.get("AGENT_BOARD_PRS_CACHE", Path.home() / ".cache" / "agent-board" / "pullrequests.json"))
 
 
 class FetchError(RuntimeError):
@@ -188,6 +190,28 @@ class PrData:
     errors: list[str] = field(default_factory=list)
     fetched_at: float = 0.0
     repos: dict[str, str] = field(default_factory=dict)  # remote key -> project path
+    remembered: bool = False  # from the board's last run: shown until the first load is in
+
+    @staticmethod
+    def load(path: Path) -> Optional["PrData"]:
+        """What the last run saved; None when there is nothing usable."""
+        try:
+            d = json.loads(path.read_text())
+            mine, review = ([kind(**{k: tuple(v) if isinstance(v, list) else v for k, v in p.items()}) for p in d[name]] for name, kind in (("mine", MyPr), ("review", ReviewPr)))
+            return PrData(mine, review, [], float(d["fetched_at"]), dict(d["repos"]), remembered=True)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):  # also a file of another version
+            return None
+
+    def save(self, path: Path) -> None:
+        if self.errors:  # an incomplete load must not replace a good one
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"mine": [asdict(p) for p in self.mine], "review": [asdict(p) for p in self.review], "fetched_at": self.fetched_at, "repos": self.repos}))
+            tmp.replace(path)
+        except OSError:
+            pass
 
 
 # ───────────────────────────── normalisers ─────────────────────────────

@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import agent_board as ab
 import pullrequests as prs
@@ -161,6 +162,52 @@ class OnTheBoard(unittest.TestCase):
         self.assertEqual(self.b.meta.settings["self_review_skills"], "a:b")
         self.b._commit_setting("self_review", "")
         self.assertNotIn("self_review_skills", self.b.meta.settings)
+
+
+class AfterARestart(unittest.TestCase):
+    """Loading the pull requests takes half a minute with many of them: until then the board shows the ones of its last run."""
+
+    def setUp(self):
+        self.cache = Path(tempfile.mkdtemp()) / "sub" / "prs.json"
+        self.sessions = [session(opened=[5], reviewed_at=NOW - 100)]
+
+    def load(self, mine, errors=()):
+        """One board that loads `mine` and exits."""
+        b = board(self.sessions, loaded=False)
+        data = prs.PrData(mine=mine, review=[prs.ReviewPr("gitlab", "acme/maps", 9, "theirs", "u", flags=("new",))], errors=list(errors), fetched_at=NOW, repos={GITLAB.key: PATH})
+        with mock.patch.object(prs, "fetch_all", return_value=data):
+            ab.PrLoader(b, cache_path=self.cache).refresh()
+        return b
+
+    def restart(self):
+        b = board(self.sessions, loaded=False)
+        ab.PrLoader(b, cache_path=self.cache)
+        return b
+
+    def test_the_categories_are_there_at_once(self):
+        before = self.load([mr(5, requested=("ann",))])
+        b = self.restart()
+        self.assertEqual(b.groups()[0][0], "Ready to merge")
+        self.assertEqual((b.prs.mine, b.prs.review, b.prs.fetched_at), (before.prs.mine, before.prs.review, NOW))
+
+    def test_a_failed_load_keeps_the_last_good_one(self):
+        self.load([mr(5)])
+        self.load([], errors=["GitLab (your MRs): timeout"])
+        self.assertEqual(len(self.restart().prs.mine), 1)
+
+    def test_remembered_ones_are_not_merged_before_they_are_loaded_again(self):
+        self.load([mr(5, draft=False, decision="approved", checks="pass")])
+        b = self.restart()
+        self.assertIn("still loading", b._merge_refusal(b.prs.mine[0]))
+        b = self.load([mr(5, draft=False, decision="approved", checks="pass")])
+        self.assertEqual(b._merge_refusal(b.prs.mine[0]), "")
+
+    def test_no_file_or_a_broken_one_is_no_problem(self):
+        self.assertIsNone(self.restart().prs)
+        self.cache.parent.mkdir()
+        for text in ("not json", "[]", '{"mine": [{"unknown": 1}]}'):
+            self.cache.write_text(text)
+            self.assertIsNone(self.restart().prs)
 
 
 class SkillsInTheTranscript(unittest.TestCase):
