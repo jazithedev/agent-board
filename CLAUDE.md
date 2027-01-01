@@ -64,3 +64,10 @@ From the PR template, and how the history is kept:
 - Update `README.md` and the `?` help (`HELP_BY_VIEW`, in sections, and `HELP_COMMON` in `agent_board.py`) for new keys or behaviour. `_hint_segs` holds the footer and confirm-line texts.
 - Commit subjects are Conventional Commits with the new version at the end, e.g. `feat(prs): merge a pull request with m in My PRs (0.18.0)`. Typical scopes: `sessions`, `prs`, `review`, `prompt`, `ci`.
 - Keep comments in the existing style: short, explaining *why*, often inline after the code.
+
+## Publishing
+
+- No pull requests for the owner's own changes. Run the tests, commit on `main` and push to `origin main`.
+- Other sessions push too: fetch and rebase first, and never rewrite pushed history.
+- After a push, run `agent-board --update`. The installed command runs its own clone in `~/.local/share/agent-board/src`. Then ask the owner to restart the board.
+- This repository is public. Never commit a work e-mail address or details about an employer.
